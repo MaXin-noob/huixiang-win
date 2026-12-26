@@ -1,0 +1,11 @@
+# 依赖
+node_modules/
+
+# Tauri 构建产物
+src-tauri/target/
+src-tauri/gen/schemas/
+dist/
+
+# 本地临时文件
+.tmp/
+*.log

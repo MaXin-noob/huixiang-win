@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "回响桌面壳的最小能力集：远程网页不调用任何 Tauri API，因此不授予任何权限",
+  "windows": ["main"],
+  "permissions": []
+}
