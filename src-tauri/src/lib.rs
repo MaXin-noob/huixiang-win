@@ -6,6 +6,8 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+mod speaking_overlay;
+
 /// 生产默认固定加载的回响 Web 地址。
 const DEFAULT_URL: &str = "https://ts.xinmouren.cn/";
 
@@ -14,6 +16,9 @@ const URL_ENV: &str = "HUIXIANG_URL";
 
 /// 仅用于本地排查/自动化验证：设置后为 WebView2 打开远程调试端口（如 9222）。
 const DEBUG_PORT_ENV: &str = "HUIXIANG_DEBUG_PORT";
+
+/// 仅用于本地排查/自动化验证：覆盖 WebView2 用户数据目录，避免与已安装实例共用同一份数据。
+const DATA_DIR_ENV: &str = "HUIXIANG_WEBVIEW_DATA_DIR";
 
 /// 启动后延迟多久再检查更新，避免和首屏加载抢时间。
 const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
@@ -29,7 +34,9 @@ fn client_init_script() -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!(
         "window.__HUIXIANG_CLIENT__ = Object.freeze({{ version: '{version}', platform: 'windows' }});\n\
-         window.addEventListener('contextmenu', function (event) {{ event.preventDefault(); }}, {{ capture: true }});\n"
+         window.addEventListener('contextmenu', function (event) {{ event.preventDefault(); }}, {{ capture: true }});\n\
+         {bridge}\n",
+        bridge = speaking_overlay::BRIDGE_INIT_SCRIPT
     )
 }
 
@@ -150,6 +157,14 @@ fn debug_browser_args() -> Option<String> {
     ))
 }
 
+fn webview_data_dir() -> Option<std::path::PathBuf> {
+    std::env::var(DATA_DIR_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 fn default_url() -> Url {
     DEFAULT_URL
         .parse()
@@ -206,6 +221,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .manage(speaking_overlay::SpeakingOverlayState::default())
+        .invoke_handler(tauri::generate_handler![
+            speaking_overlay::set_speaking_users
+        ])
         .on_permission_request(|webview, kind| {
             // 只自动允许主窗口的麦克风与桌面通知请求；其余权限和其它窗口走系统默认流程。
             if is_auto_allowed_permission(webview.label(), kind) {
@@ -215,6 +234,14 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            let debug_args = debug_browser_args();
+            let data_dir = webview_data_dir();
+            // 先建隐藏的说话头像浮窗，保证主页面加载后上报的第一个说话状态就能被渲染。
+            let overlay = speaking_overlay::create_overlay_window(
+                app.handle(),
+                data_dir.as_deref(),
+                debug_args.as_deref(),
+            )?;
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry))
                 .title("回响")
                 .inner_size(1280.0, 800.0)
@@ -237,10 +264,20 @@ pub fn run() {
                     }
                     NewWindowResponse::Deny
                 });
-            if let Some(args) = debug_browser_args() {
+            if let Some(dir) = &data_dir {
+                builder = builder.data_directory(dir.clone());
+            }
+            if let Some(args) = debug_args {
                 builder = builder.additional_browser_args(&args);
             }
-            let _main_window = builder.build()?;
+            let main_window = builder.build()?;
+            // 浮窗是常驻窗口：主窗口关闭时一并关闭，否则隐藏的浮窗会让进程无法退出。
+            let overlay_handle = overlay.clone();
+            main_window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    let _ = overlay_handle.close();
+                }
+            });
             spawn_update_check(app.handle().clone());
             Ok(())
         })

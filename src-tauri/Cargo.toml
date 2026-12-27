@@ -19,7 +19,11 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 # 与 KUKO 相同：用系统 TLS（Windows 上为 SChannel）替代 rustls，避免 MSVC 编译 ring 失败
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1
