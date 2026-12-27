@@ -24,12 +24,17 @@ huixiang-win/
    ├─ tauri.conf.json            # frontendDist 直接是远程 URL；NSIS 打包配置
    ├─ capabilities/default.json  # 主窗口能力集：permissions 为空
    ├─ capabilities/speaking.json # 说话浮窗桥接：仅 main 窗口（local + remote https://ts.xinmouren.cn）可调用 set_speaking_users
+   ├─ capabilities/client-settings.json # 设置页能力集：仅 main 窗口可调用 client_* 命令
+   ├─ permissions/client-settings.toml  # allow-client-*-settings 命令白名单（设置读写/检查更新/快捷键录制）
    ├─ permissions/speaking.toml  # allow-set-speaking-users 命令白名单（仅 set_speaking_users）
    ├─ icons/                     # 由 huixiang-web/public/icons/icon-512.png 生成
    └─ src/
       ├─ main.rs
       ├─ lib.rs                  # 窗口创建、导航/新窗口拦截、麦克风/通知权限放行、客户端标记与禁用右键、启动检查更新
-      └─ speaking_overlay.rs     # 说话头像浮窗：DOM 影子观察桥接 + 无边框置顶透明穿透窗口 + 脚本注入
+      ├─ memory.rs               # 后台空闲（最小化/失焦/托盘）时把主窗口 WebView2 设为 Low 内存档位，恢复时回 Normal
+      ├─ settings.rs             # 「设置 → 客户端」读写/校验、窗口状态持久化、全局快捷键与开机自启
+      ├─ speaking_slots.rs       # 说话头像浮窗的槽位分配（防闪烁）与空闲计时
+      └─ speaking_overlay.rs     # 说话头像浮窗：DOM 影子观察桥接 + 无边框置顶透明穿透窗口（按需创建/空闲销毁）+ 脚本注入
 ```
 
 ## 相对 KUKO 的复用与差异
@@ -61,7 +66,8 @@ huixiang-win/
 | 桌面通知 | 同上，仅 `main` 窗口的 `PermissionKind::Notifications` 自动 Allow；远程页面可直接使用 `Notification` |
 | 客户端标记 | `initialization_script` 注入 `window.__HUIXIANG_CLIENT__ = { version, platform: 'windows' }`（版本取 Cargo 包版本），网页版不受影响 |
 | 右键菜单 | `initialization_script` 捕获并 `preventDefault()` `contextmenu`，仅客户端窗口生效；不拦截键盘事件，Ctrl+V 粘贴正常 |
-| 说话头像浮窗 | 注入到网页的桥接脚本观察 `.sh-member.talking`，取 `.sh-member-name` 昵称与头像 `img`（相对地址按页面地址解析）；变化时防抖调用 IPC `set_speaking_users`（最多 5 人、空列表隐藏）。壳在屏幕左侧显示 `speaking-overlay` 浮窗：透明无边框、置顶、不抢焦点、鼠标穿透、跳过任务栏/Alt+Tab、左侧边缘垂直居中（距左 10 逻辑像素）、208×380 逻辑像素，头像是圆形成说话光晕，无头像/加载失败回退首字母色块，昵称按 `textContent` 写入并单行省略；浮窗页面为 `about:blank`，每次更新先重放幂等的初始化脚本再渲染 |
+| 说话头像浮窗 | 注入到网页的桥接脚本观察 `.sh-member.talking`，取 `.sh-member-name` 昵称与头像 `img`（相对地址按页面地址解析）；变化时防抖调用 IPC `set_speaking_users`（最多上报 10 人、空列表隐藏）。壳显示 `speaking-overlay` 浮窗：透明无边框、置顶、不抢焦点、鼠标穿透、跳过任务栏/Alt+Tab、贴靠左/右边缘垂直居中（默认左，距边 10 逻辑像素）、小/中/大档位（默认中 208×380 逻辑像素），头像是圆形成说话光晕，无头像/加载失败回退首字母色块，昵称按 `textContent` 写入并单行省略；浮窗页面为 `about:blank`，每次更新先重放幂等的初始化脚本再渲染。**浮窗不再启动常驻**：首次有人说话时才在后台线程按需创建（避免阻塞同步 IPC 命令），隐藏后空闲 30 秒销毁窗口与它的 WebView2，再次说话时重建；人数由客户端设置决定（1–10，默认 5） |
+| 内存优化 | 主窗口最小化/隐藏到托盘等后台状态时，把主窗口的 WebView2 设为 `Low` 内存档位（`SetMemoryUsageTargetLevel`，只切 Low/Normal，**不启用** `TrySuspend`/Suspend，避免语音采集/直播共享断流）；窗口恢复显示后回到 `Normal`。浮窗按需创建 + 空闲销毁（见上一行） |
 | 导航 | 与入口同源（协议+主机+端口）放行；站外 http/https/mailto 用系统默认浏览器打开并取消应用内导航 |
 | `window.open` / `target="_blank"` | 一律用系统浏览器打开并拒绝在壳内新开窗口（`NewWindowResponse::Deny`） |
 | 数据持久化 | WebView2 默认用户数据目录，登录态与浏览器类似保存在本地 |
@@ -88,18 +94,19 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 - `HUIXIANG_URL`：覆盖入口地址（例如 `http://localhost:5173` 对接本地前端）。
 - `HUIXIANG_DEBUG_PORT`：为 WebView2 打开远程调试端口（如 `9222`），仅在本地排查/自动化验证时使用，不要在正式使用中设置。
 - `HUIXIANG_WEBVIEW_DATA_DIR`：为 WebView2 指定独立用户数据目录（自动化验证/排查用，避免污染正式登录态）。
+- `HUIXIANG_OVERLAY_IDLE_RELEASE_MS`：仅排查/自动化验证用，覆盖浮窗隐藏后的空闲销毁延迟（毫秒；默认 30000，0 或非法值忽略）。
 
 ## 实测方法
 
 ```bash
 node scripts/verify-cdp.mjs            # 启动 exe → 检查页面 URL/标题 → 测麦克风 → 测屏幕共享 → 截图 → 结束进程
 node scripts/verify-cdp.mjs --skip-display --test-notification   # 跳过屏幕共享，额外测试一条桌面通知
-node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 exe → 注入 talking 成员 → 校验浮窗显示/位置/样式/穿透/最多 5 人/隐藏与截图
+node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 exe → 注入 talking 成员 → 校验按需创建/显示/位置/样式/穿透/最多 5 人/隐藏与截图
 ```
 
 脚本通过 `HUIXIANG_DEBUG_PORT` 让 Rust 侧为 WebView2 追加 `--remote-debugging-port=<port>`，再用 CDP 读取页面信息并调用 `getUserMedia` / `getDisplayMedia`、检查客户端标记/右键/通知权限；不会移动鼠标或键盘。实测结果见下文与 `docs/verification/`。
 
-浮窗实测脚本用 `HUIXIANG_WEBVIEW_DATA_DIR` 隔离 WebView2 数据目录，注入 `.sh-member.talking` 假成员（CDP 先调用 `set_speaking_users` 验证 IPC 权限，再验证网页桥接的 DOM 观察），并用 `scripts/win-overlay-probe.ps1` 在 Win32 侧校验浮窗窗口样式/置顶/不抢焦点/鼠标穿透/位置尺寸，同时保存浮窗截图到 `docs/verification/speaking-overlay.png`（2 人）与 `speaking-overlay-5.png`（7 个 talking 成员时只显示 5 人）；全程不移动鼠标、不抢前台。
+浮窗实测脚本用 `HUIXIANG_WEBVIEW_DATA_DIR` 隔离 WebView2 数据目录，注入 `.sh-member.talking` 假成员（CDP 先调用 `set_speaking_users` 验证 IPC 权限，再验证网页桥接的 DOM 观察），并用 `scripts/win-overlay-probe.ps1` 在 Win32 侧校验浮窗窗口样式/置顶/不抢焦点/鼠标穿透/位置尺寸，同时保存浮窗截图到 `docs/verification/speaking-overlay.png`（2 人）与 `speaking-overlay-5.png`（7 个 talking 成员时只显示 5 人）；全程不移动鼠标、不抢前台。初始无说话人时不再预先创建浮窗窗口（按需创建）。
 
 ## 实测结果（2026-12-26，本机）
 
@@ -182,6 +189,17 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 - 0.1.4：新增「设置 → 客户端」客户端专属设置（开机自启动、关闭窗口行为、启动行为、记住窗口状态、界面缩放 100/110/125、说话头像浮窗开关/人数 1–10/左右/大小、客户端更新检查、全局快捷键、托盘菜单）；并加入托盘不可用时的兜底（托盘图标不可见时关闭窗口直接退出，不再出现「关了窗口退不出去」）。
 - 构建与测试：`cargo test` 35 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功。
 - 发布：推送 tag `v0.1.4` 触发 `.github/workflows/release.yml`，产出 `huixiang_0.1.4_x64-setup.exe`、同名 `.sig` 与 `latest.json`（版本 0.1.4）。
+
+## 实测结果（2026-12-27，0.1.4 + 内存优化，本机）
+
+内存优化（未发版，客户端分支）：
+
+- 后台空闲（最小化/隐藏到托盘/失焦后）把主窗口 WebView2 设为 `Low` 内存档位（`ICoreWebView2_19::SetMemoryUsageTargetLevel`，只切 Low/Normal，不启用 `TrySuspend`/Suspend，避免影响语音采集/直播共享）；窗口恢复显示后切回 `Normal`。
+- 说话头像浮窗不再启动常驻：首次有人说话时才按需创建（独立线程创建，避免同步 IPC 回调里阻塞主事件循环导致页面 invoke 死锁）；隐藏后空闲 30 秒销毁浮窗窗口与它的 WebView2，再次说话时重建。0.5 秒 linger、位置、尺寸与槽位排版保持不变。
+- 构建与测试：`cargo test` 50 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功（`src-tauri/target/release/huixiang.exe`，7,454,208 字节）。
+- 最小化内存实测（`.tmp/mem81/after-min2/result.json`）：初始 wsPrivate 120.2 MB；最小化 35 秒后 84.2 MB（约降 36 MB）；最小化 50 秒 84.6 MB；恢复窗口 5/10 秒 85.2/86.4 MB；日志 `WebView2 内存档位已设为 Low/Normal（窗口 main）`。
+- 浮窗按需创建/释放实测（`.tmp/mem81/after-overlay/result.json`，`HUIXIANG_OVERLAY_IDLE_RELEASE_MS=8000`）：初始无浮窗窗口、7 个 WebView2 进程 wsPrivate 110.5 MB；首次说话后按需创建（耗时约 97ms）显示时 140.8 MB；隐藏后空闲 8 秒销毁回到 7 个进程 115.1 MB；再次说话重建（约 86ms）显示 139.2 MB、空闲销毁后 110.1 MB。
+- 行为回归（`node scripts/verify-speaking-overlay.mjs`）：15/15 项通过；初始无说话人不创建浮窗窗口；注入 talking 后按需创建并显示，置顶/跳过任务栏/不抢焦点/分层透明/鼠标穿透/左侧 10px/垂直居中/208×380/7 人只显示 5 人/隐藏均通过。
 
 ## 已知限制 / TODO
 

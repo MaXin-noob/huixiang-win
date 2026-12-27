@@ -19,8 +19,10 @@ use tauri_plugin_global_shortcut::{
 };
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+mod memory;
 mod settings;
 mod speaking_overlay;
+mod speaking_slots;
 
 use settings::{
     config_file_path, load_settings, load_window_state, save_settings, save_window_state,
@@ -160,6 +162,31 @@ fn tray_action(menu_id: &str) -> Option<TrayAction> {
     }
 }
 
+/// 托盘图标鼠标事件 → 动作（纯函数，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayClickAction {
+    /// 左键按下：切换主窗口显示/隐藏。
+    ToggleWindow,
+    /// 右键松开：锚定托盘图标顶部弹出右键菜单。
+    ShowMenu,
+}
+
+fn tray_click_action(event: &TrayIconEvent) -> Option<TrayClickAction> {
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Down,
+            ..
+        } => Some(TrayClickAction::ToggleWindow),
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            ..
+        } => Some(TrayClickAction::ShowMenu),
+        _ => None,
+    }
+}
+
 /// 显示并聚焦主窗口（若窗口应保持最大化则先最大化）。
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
@@ -223,19 +250,23 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
+        // 关闭默认的「按鼠标位置弹出」：tray-icon 默认在右键松开时用
+        // TrackPopupMenu(TPM_BOTTOMALIGN, cursor.x, cursor.y)，菜单底边贴在鼠标处，位置偏低。
+        // 改由 on_tray_icon_event 手动 tray.show_menu()，它按托盘图标矩形顶部定位（rect.left,
+        // rect.top），菜单整体比默认位置略高一点。
+        .show_menu_on_right_click(false)
         .tooltip("回响")
         .on_menu_event(|app_handle, event| {
             handle_tray_menu_event(app_handle, event.id().as_ref());
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Down,
-                ..
-            } = event
-            {
-                toggle_main_window(tray.app_handle());
+        .on_tray_icon_event(|tray, event| match tray_click_action(&event) {
+            Some(TrayClickAction::ToggleWindow) => toggle_main_window(tray.app_handle()),
+            Some(TrayClickAction::ShowMenu) => {
+                if let Err(err) = tray.show_menu() {
+                    eprintln!("[huixiang-win] 弹出托盘菜单失败: {err}");
+                }
             }
+            None => {}
         });
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -709,7 +740,7 @@ fn client_set_shortcut_capture(
     }
 }
 
-fn debug_browser_args() -> Option<String> {
+pub(crate) fn debug_browser_args() -> Option<String> {
     let port: u16 = std::env::var(DEBUG_PORT_ENV).ok()?.trim().parse().ok()?;
     if port == 0 {
         return None;
@@ -719,7 +750,7 @@ fn debug_browser_args() -> Option<String> {
     ))
 }
 
-fn webview_data_dir() -> Option<PathBuf> {
+pub(crate) fn webview_data_dir() -> Option<PathBuf> {
     std::env::var(DATA_DIR_ENV)
         .ok()
         .map(|value| value.trim().to_string())
@@ -841,12 +872,6 @@ pub fn run() {
                 tray_hint_shown: AtomicBool::new(false),
             });
 
-            // 先建隐藏的说话头像浮窗，保证主页面加载后上报的第一个说话状态就能被渲染。
-            let overlay = speaking_overlay::create_overlay_window(
-                &handle,
-                data_dir.as_deref(),
-                debug_args.as_deref(),
-            )?;
             let mut builder =
                 WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(entry))
                     .title("回响")
@@ -943,9 +968,6 @@ pub fn run() {
                 _ => {}
             });
 
-            // 与应用退出无关的浮窗常驻引用：主窗口关闭到托盘时浮窗继续工作；退出流程见 quit_app。
-            let _ = &overlay;
-
             build_tray(&handle)?;
 
             // 注册全局快捷键：非法/冲突的快捷键只记日志，不影响启动。
@@ -962,6 +984,7 @@ pub fn run() {
                 spawn_update_check(handle.clone());
             }
             spawn_window_state_saver(handle.clone());
+            memory::spawn_background_memory_optimizer(handle.clone());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -1050,6 +1073,54 @@ mod tests {
         assert_eq!(
             ClientCommand::PushToTalk(false).script(),
             "window.dispatchEvent(new CustomEvent('huixiang:client-command', { detail: { action: 'push-to-talk', pressed: false } }));"
+        );
+    }
+
+    #[test]
+    fn tray_click_event_maps_to_actions() {
+        fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+            TrayIconEvent::Click {
+                id: tauri::tray::TrayIconId::new("huixiang-tray-test"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: tauri::Rect {
+                    position: PhysicalPosition::new(0.0, 0.0).into(),
+                    size: PhysicalSize::new(0.0, 0.0).into(),
+                },
+                button,
+                button_state,
+            }
+        }
+        assert_eq!(
+            tray_click_action(&click(MouseButton::Left, MouseButtonState::Down)),
+            Some(TrayClickAction::ToggleWindow)
+        );
+        assert_eq!(
+            tray_click_action(&click(MouseButton::Right, MouseButtonState::Up)),
+            Some(TrayClickAction::ShowMenu)
+        );
+        // 左键松开、右键按下都不触发动作；其余事件类型忽略。
+        assert_eq!(
+            tray_click_action(&click(MouseButton::Left, MouseButtonState::Up)),
+            None
+        );
+        assert_eq!(
+            tray_click_action(&click(MouseButton::Right, MouseButtonState::Down)),
+            None
+        );
+        assert_eq!(
+            tray_click_action(&click(MouseButton::Middle, MouseButtonState::Up)),
+            None
+        );
+        assert_eq!(
+            tray_click_action(&TrayIconEvent::Enter {
+                id: tauri::tray::TrayIconId::new("huixiang-tray-test"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: tauri::Rect {
+                    position: PhysicalPosition::new(0.0, 0.0).into(),
+                    size: PhysicalSize::new(0.0, 0.0).into(),
+                },
+            }),
+            None
         );
     }
 
