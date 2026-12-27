@@ -3,7 +3,7 @@
 Tauri 2 薄壳桌面客户端：**不打包任何前端资源**，直接远程加载回响 Web（<https://ts.xinmouren.cn>）。网页怎么更新，客户端打开就是最新版本；壳只负责窗口、麦克风权限与站外链接的系统浏览器打开。
 
 - 应用标识：`cn.xinmouren.huixiang`
-- 版本：`0.1.4`
+- 版本：`0.1.5`
 - 程序/安装包名：`huixiang`（主程序 `huixiang.exe`，NSIS 安装包 `huixiang_<版本>_x64-setup.exe`）；窗口标题仍为「回响」，应用标识与在线更新配置不变
 - 主窗口：标题「回响」、默认 1280×800、最小 960×600
 - 安装包：NSIS（`src-tauri/target/release/bundle/nsis/`），同时生成 updater 签名（`.sig`）
@@ -87,7 +87,7 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 
 - 可执行文件：`src-tauri/target/release/huixiang.exe`
 - NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.4_x64-setup.exe`
-- updater 签名：`huixiang_0.1.4_x64-setup.exe.sig`
+- updater 签名：`huixiang_0.1.5_x64-setup.exe.sig`
 
 环境变量（仅本地开发/排查）：
 
@@ -143,7 +143,7 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
   私钥与密码只保存在本机/Secrets，不要提交到仓库或写进日志。
 - 发布流程（需发版许可后执行）：
   1. 同步升级 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的版本号；
-  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.4`）；
+  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.5`）；
   3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；
   4. 已安装的旧版客户端启动后约 5 秒检查更新 → 弹窗确认 → 下载安装 → 自动重启。
 - 说明：更新端点是 `releases/latest`（不会指向 draft / prerelease），所以 workflow 中 `releaseDraft: false`、`prerelease: false`；仅网页版内容变更时不需要发客户端新版（壳远程加载网页）。
@@ -192,7 +192,7 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 
 ## 实测结果（2026-12-27，0.1.4 + 内存优化，本机）
 
-内存优化（未发版，客户端分支）：
+内存优化（随 0.1.5 发布）：
 
 - 后台空闲（最小化/隐藏到托盘/失焦后）把主窗口 WebView2 设为 `Low` 内存档位（`ICoreWebView2_19::SetMemoryUsageTargetLevel`，只切 Low/Normal，不启用 `TrySuspend`/Suspend，避免影响语音采集/直播共享）；窗口恢复显示后切回 `Normal`。
 - 说话头像浮窗不再启动常驻：首次有人说话时才按需创建（独立线程创建，避免同步 IPC 回调里阻塞主事件循环导致页面 invoke 死锁）；隐藏后空闲 30 秒销毁浮窗窗口与它的 WebView2，再次说话时重建。0.5 秒 linger、位置、尺寸与槽位排版保持不变。
@@ -200,6 +200,12 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 - 最小化内存实测（`.tmp/mem81/after-min2/result.json`）：初始 wsPrivate 120.2 MB；最小化 35 秒后 84.2 MB（约降 36 MB）；最小化 50 秒 84.6 MB；恢复窗口 5/10 秒 85.2/86.4 MB；日志 `WebView2 内存档位已设为 Low/Normal（窗口 main）`。
 - 浮窗按需创建/释放实测（`.tmp/mem81/after-overlay/result.json`，`HUIXIANG_OVERLAY_IDLE_RELEASE_MS=8000`）：初始无浮窗窗口、7 个 WebView2 进程 wsPrivate 110.5 MB；首次说话后按需创建（耗时约 97ms）显示时 140.8 MB；隐藏后空闲 8 秒销毁回到 7 个进程 115.1 MB；再次说话重建（约 86ms）显示 139.2 MB、空闲销毁后 110.1 MB。
 - 行为回归（`node scripts/verify-speaking-overlay.mjs`）：15/15 项通过；初始无说话人不创建浮窗窗口；注入 talking 后按需创建并显示，置顶/跳过任务栏/不抢焦点/分层透明/鼠标穿透/左侧 10px/垂直居中/208×380/7 人只显示 5 人/隐藏均通过。
+
+## 实测结果（2026-12-27，0.1.5，本机）
+
+- 0.1.5：后台 WebView2 低内存优化（Low 档位）与说话头像浮窗按需创建/空闲销毁，另含浮窗槽位渲染防闪烁与托盘右键菜单上移；版本号在 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 同步为 `0.1.5`，应用标识与更新配置不变。
+- 验证：`cargo test` 50 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功；内存与浮窗实测见上一节。
+- 发布：推送 tag `v0.1.5` 触发 `.github/workflows/release.yml`，产出 `huixiang_0.1.5_x64-setup.exe`、同名 `.sig` 与 `latest.json`（版本 0.1.5）；latest.json 两个平台 url 为 `https://github.com/MaXin-noob/huixiang-win/releases/download/v0.1.5/...` 直链（非 api.github.com）。
 
 ## 已知限制 / TODO
 
