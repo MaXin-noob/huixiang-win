@@ -50,3 +50,25 @@ jobs:
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true
+
+      # tauri-action 生成的 latest.json 用的是 api.github.com 资产 API 地址，匿名访问会撞
+      # GitHub API 60 次/小时限流（403）。发布后把它改写成 github.com 的下载直链再覆盖上传，
+      # 签名等其它字段原样保留。脚本见 scripts/rewrite-latest-json.mjs。
+      - name: Rewrite latest.json to direct download URLs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          repo="${GITHUB_REPOSITORY}"
+          workdir="$(mktemp -d)"
+          exe_url="$(gh api "repos/${repo}/releases/tags/${tag}" --jq '.assets[] | select(.name | test("_x64-setup\\.exe$")) | .browser_download_url' | head -n 1)"
+          if [ -z "${exe_url}" ]; then
+            echo "未在 Release ${tag} 中找到 *_x64-setup.exe 资产" >&2
+            exit 1
+          fi
+          gh release download "${tag}" --repo "${repo}" --pattern latest.json --dir "${workdir}" --clobber
+          node scripts/rewrite-latest-json.mjs "${workdir}/latest.json" "${exe_url}"
+          gh release upload "${tag}" "${workdir}/latest.json" --repo "${repo}" --clobber
+          echo "latest.json url -> ${exe_url}"
