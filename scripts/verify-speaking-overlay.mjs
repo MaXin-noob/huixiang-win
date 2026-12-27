@@ -215,9 +215,9 @@ try {
   console.log('[page]', JSON.stringify(info))
   check('页面为 ts.xinmouren.cn 且注入脚本已运行', /^https:\/\/ts\.xinmouren\.cn/.test(info.href) && info.hasBridge, info.href)
 
-  // 初始状态：浮窗窗口已创建但隐藏。
-  const initial = await waitFor('浮窗窗口创建', (s) => s.found, 20000)
-  check('初始无说话人时浮窗隐藏', initial.visible === false, { visible: initial.visible, rect: initial.rect, flags: initial.flags })
+  // 初始状态：浮窗按需创建，没有说话人时不创建浮窗窗口（节省一份 WebView2 运行时内存）。
+  const initial = probe()
+  check('初始无说话人时不创建浮窗窗口（按需创建）', initial.found === false, { found: initial.found, visible: initial.visible })
 
   // 直接调用一次 IPC，确认远程能力允许（返回 ok）。
   const invokeResult = await cdp.evaluate(
