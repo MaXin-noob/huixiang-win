@@ -1,6 +1,6 @@
 [package]
 name = "huixiang-win"
-version = "0.1.0"
+version = "0.1.1"
 description = "回响 Windows 客户端"
 authors = ["回响"]
 edition = "2024"
@@ -15,7 +15,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+# 与 KUKO 相同：用系统 TLS（Windows 上为 SChannel）替代 rustls，避免 MSVC 编译 ring 失败
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
+serde_json = "1"
 
 [profile.release]
 codegen-units = 1

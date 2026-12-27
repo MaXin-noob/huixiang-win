@@ -1,5 +1,10 @@
+use std::sync::mpsc;
+use std::time::Duration;
+
 use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// 生产默认固定加载的回响 Web 地址。
 const DEFAULT_URL: &str = "https://ts.xinmouren.cn/";
@@ -10,8 +15,130 @@ const URL_ENV: &str = "HUIXIANG_URL";
 /// 仅用于本地排查/自动化验证：设置后为 WebView2 打开远程调试端口（如 9222）。
 const DEBUG_PORT_ENV: &str = "HUIXIANG_DEBUG_PORT";
 
+/// 启动后延迟多久再检查更新，避免和首屏加载抢时间。
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
 /// WebView2 默认参数（与 wry 保持一致），在其后追加调试参数。
 const DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// 注入到主窗口页面的初始化脚本：
+/// - 给前端一个客户端标记 `window.__HUIXIANG_CLIENT__ = { version, platform: 'windows' }`；
+/// - 禁用客户端窗口的右键菜单（仅本客户端生效，网页版不受影响）；不改动任何键盘事件，
+///   因此 Ctrl+V 等粘贴快捷键保持原样。
+fn client_init_script() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "window.__HUIXIANG_CLIENT__ = Object.freeze({{ version: '{version}', platform: 'windows' }});\n\
+         window.addEventListener('contextmenu', function (event) {{ event.preventDefault(); }}, {{ capture: true }});\n"
+    )
+}
+
+/// 主窗口自动放行麦克风与桌面通知（客户端默认允许系统通知）；其它权限和其它窗口走系统默认流程。
+fn is_auto_allowed_permission(webview_label: &str, kind: PermissionKind) -> bool {
+    webview_label == "main"
+        && matches!(
+            kind,
+            PermissionKind::Microphone | PermissionKind::Notifications
+        )
+}
+
+/// 启动后在后台检查一次更新；失败只记日志，不影响使用。
+fn spawn_update_check(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = check_for_update(app).await {
+            eprintln!("[huixiang-win] 检查更新失败: {err}");
+        }
+    });
+}
+
+async fn check_for_update(app: AppHandle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 简单延迟，等首屏加载完再弹更新确认。
+    let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(UPDATE_CHECK_DELAY)).await;
+
+    let update = match app.updater()?.check().await? {
+        Some(update) => update,
+        None => return Ok(()),
+    };
+
+    if !confirm_update(&app, &update).await {
+        return Ok(());
+    }
+
+    // Windows 上 installer 启动成功后本进程会自行退出，安装程序按 /R 参数重新拉起新版本；
+    // 下载或安装失败时弹窗提示并保留当前客户端继续使用。
+    if let Err(err) = update
+        .download_and_install(|_chunk_len, _content_len| {}, || {})
+        .await
+    {
+        eprintln!("[huixiang-win] 下载/安装更新失败: {err}");
+        show_message_dialog(
+            &app,
+            "更新失败",
+            format!("下载或安装更新失败：{err}"),
+            MessageDialogKind::Error,
+            MessageDialogButtons::Ok,
+        );
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+async fn confirm_update(app: &AppHandle, update: &Update) -> bool {
+    let mut message = format!(
+        "回响 {} 已发布（当前版本 {}）。",
+        update.version, update.current_version
+    );
+    if let Some(body) = update
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|body| !body.is_empty())
+    {
+        message.push_str("\n\n更新说明：\n");
+        message.push_str(body);
+    }
+    message.push_str("\n\n是否立即下载并安装？安装完成后客户端会自动重启。");
+
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+    let mut dialog = app
+        .dialog()
+        .message(message)
+        .title("发现新版本")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "立即更新".into(),
+            "稍后".into(),
+        ));
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    // 对话框由插件切回主线程创建，这里只等用户选择结果，不占用主线程。
+    dialog.show(move |confirmed| {
+        let _ = tx.send(confirmed);
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
+fn show_message_dialog(
+    app: &AppHandle,
+    title: &str,
+    message: String,
+    kind: MessageDialogKind,
+    buttons: MessageDialogButtons,
+) {
+    let mut dialog = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(kind)
+        .buttons(buttons);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
+}
 
 fn debug_browser_args() -> Option<String> {
     let port: u16 = std::env::var(DEBUG_PORT_ENV).ok()?.trim().parse().ok()?;
@@ -77,9 +204,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .on_permission_request(|webview, kind| {
-            // 只自动允许主窗口的麦克风请求；其余权限和其它窗口走系统默认流程。
-            if webview.label() == "main" && kind == PermissionKind::Microphone {
+            // 只自动允许主窗口的麦克风与桌面通知请求；其余权限和其它窗口走系统默认流程。
+            if is_auto_allowed_permission(webview.label(), kind) {
                 PermissionResponse::Allow
             } else {
                 PermissionResponse::Default
@@ -90,6 +219,7 @@ pub fn run() {
                 .title("回响")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(960.0, 600.0)
+                .initialization_script(client_init_script())
                 .on_navigation(move |url| {
                     if is_allowed_navigation(url, &allowed_base) {
                         return true;
@@ -111,6 +241,7 @@ pub fn run() {
                 builder = builder.additional_browser_args(&args);
             }
             let _main_window = builder.build()?;
+            spawn_update_check(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -156,5 +287,48 @@ mod tests {
         assert!(is_external_scheme(&url("mailto:a@b.c")));
         assert!(!is_external_scheme(&url("javascript:alert(1)")));
         assert!(!is_external_scheme(&url("file:///c:/windows/win.ini")));
+    }
+
+    #[test]
+    fn client_init_script_injects_marker_and_disables_context_menu() {
+        let version = env!("CARGO_PKG_VERSION");
+        let script = client_init_script();
+        assert!(script.contains(&format!(
+            "window.__HUIXIANG_CLIENT__ = Object.freeze({{ version: '{version}', platform: 'windows' }})"
+        )));
+        assert!(script.contains("addEventListener('contextmenu'"));
+        assert!(script.contains("event.preventDefault()"));
+        // 只拦截右键菜单，不拦截键盘事件，Ctrl+V 等粘贴快捷键不受影响。
+        assert!(!script.contains("keydown"));
+        assert!(!script.contains("keypress"));
+        assert!(!script.contains("keyup"));
+    }
+
+    #[test]
+    fn main_window_auto_allows_only_microphone_and_notifications() {
+        assert!(is_auto_allowed_permission(
+            "main",
+            PermissionKind::Microphone
+        ));
+        assert!(is_auto_allowed_permission(
+            "main",
+            PermissionKind::Notifications
+        ));
+        assert!(!is_auto_allowed_permission(
+            "main",
+            PermissionKind::Camera
+        ));
+        assert!(!is_auto_allowed_permission(
+            "main",
+            PermissionKind::Geolocation
+        ));
+        assert!(!is_auto_allowed_permission(
+            "other",
+            PermissionKind::Microphone
+        ));
+        assert!(!is_auto_allowed_permission(
+            "other",
+            PermissionKind::Notifications
+        ));
     }
 }

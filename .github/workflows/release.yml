@@ -1,0 +1,52 @@
+name: Release
+
+# 推送 v* 标签时构建 Windows NSIS 安装包、生成 updater 签名与 latest.json 并发布 GitHub Release。
+# 标签必须与 package.json / tauri.conf.json / Cargo.toml 中的版本一致，例如 v0.1.1。
+# 需要在仓库 Settings → Secrets and variables → Actions 配置：
+#   TAURI_SIGNING_PRIVATE_KEY          updater 签名私钥（完整内容或文件路径）
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD 私钥密码
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and release (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build and release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: '回响 v__VERSION__'
+          releaseBody: '回响 Windows 客户端 v__VERSION__。网页版内容统一在线更新，客户端仅在有壳层变更时发布新版本。'
+          releaseDraft: false
+          prerelease: false
+          uploadUpdaterJson: true
