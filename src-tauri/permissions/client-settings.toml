@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-client-settings"
+description = "允许回响网页版在 main 窗口调用客户端设置相关命令：读取/保存客户端设置、手动检查更新、快捷键录入期间暂停/恢复全局快捷键"
+commands.allow = ["client_get_settings", "client_set_settings", "client_check_update", "client_set_shortcut_capture"]
