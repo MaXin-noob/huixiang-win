@@ -15,16 +15,21 @@ Tauri 2 薄壳桌面客户端：**不打包任何前端资源**，直接远程�
 huixiang-win/
 ├─ package.json                  # 仅包含 @tauri-apps/cli，不含前端依赖
 ├─ scripts/verify-cdp.mjs        # 打包产物实测脚本（WebView2 远程调试 + CDP）
+├─ scripts/verify-speaking-overlay.mjs  # 说话头像浮窗实测脚本（CDP 注入 talking 成员 + Win32 校验浮窗）
+├─ scripts/win-overlay-probe.ps1 # Win32 浮窗探针（窗口样式/位置/置顶/命中测试/截图）
 ├─ docs/verification/            # 实测截图
 └─ src-tauri/
    ├─ Cargo.toml                 # tauri 2 + tauri-plugin-opener/dialog/updater
    ├─ build.rs
    ├─ tauri.conf.json            # frontendDist 直接是远程 URL；NSIS 打包配置
    ├─ capabilities/default.json  # 主窗口能力集：permissions 为空
+   ├─ capabilities/speaking.json # 说话浮窗桥接：仅 main 窗口（local + remote https://ts.xinmouren.cn）可调用 set_speaking_users
+   ├─ permissions/speaking.toml  # allow-set-speaking-users 命令白名单（仅 set_speaking_users）
    ├─ icons/                     # 由 huixiang-web/public/icons/icon-512.png 生成
    └─ src/
       ├─ main.rs
-      └─ lib.rs                  # 窗口创建、导航/新窗口拦截、麦克风/通知权限放行、客户端标记与禁用右键、启动检查更新
+      ├─ lib.rs                  # 窗口创建、导航/新窗口拦截、麦克风/通知权限放行、客户端标记与禁用右键、启动检查更新
+      └─ speaking_overlay.rs     # 说话头像浮窗：DOM 影子观察桥接 + 无边框置顶透明穿透窗口 + 脚本注入
 ```
 
 ## 相对 KUKO 的复用与差异
@@ -36,14 +41,15 @@ huixiang-win/
 - `tauri-plugin-opener` 作为系统浏览器打开方式；
 - `tauri-plugin-updater` 的 GitHub Releases 更新思路（签名密钥与端点独立，不复用 KUKO 的密钥/渠道）；
 - NSIS 打包配置（installer/uninstaller 图标、`targets: ["nsis"]`）。
+- 说话头像浮窗的交互与视觉：左侧边缘垂直居中、最多 5 人、无边框透明置顶不抢焦点鼠标穿透、说话光晕动画、圆形头像回退首字母色块、昵称单行省略（参考 KUKO 的 `speaking-overlay.html` / `speaking-overlay.css` / `SpeakingOverlay.tsx`）。
 
-未复用：KUKO 的前端 UI 与业务代码、speaking-overlay 浮窗、CloudBase/RTC 依赖、`kio` 相关能力。
+未复用：KUKO 的前端 UI 与业务代码、KUKO 版 speaking-overlay 的工程接线（本地 HTML 入口、Vite 多页构建、前端 `invoke/permission` 权限声明，回响是远程 URL 薄壳，改为 Rust 侧 `about:blank` 浮窗 + 初始化脚本渲染）、CloudBase/RTC 依赖、`kio` 相关能力。
 
 与 KUKO 的不同：
 
 - 不打包 dist，`tauri.conf.json` 的 `build.frontendDist` 直接是 `https://ts.xinmouren.cn`，窗口由 Rust 在 setup 里创建；
 - updater 走本仓库自己的签名公钥与 GitHub Releases（`releases/latest/download/latest.json`），并随 `createUpdaterArtifacts: true` 生成签名产物；
-- capability 不授予任何 Tauri API 权限（`permissions: []`），远程网页无法调用壳的任何 IPC 能力；客户端标记、禁用右键、通知放行都在 Rust 侧完成；
+- 默认 capability 不授予任何 Tauri API 权限（`permissions: []`）；另新增 `speaking-overlay` capability（窗口 `main`、仅 `allow-set-speaking-users` → 仅 `set_speaking_users` 一个命令、`remote.urls` 精确为 `["https://ts.xinmouren.cn"]`），用于网页把当前说话成员上报给浮窗。生产构建下 Tauri 把 `frontendDist` 指向的 `https://ts.xinmouren.cn` 判定为本地上下文（`is_local_url`），所以同时声明 `local: true`（开发构建下该页面是 remote 来源，靠 remote 规则放行）；其他窗口/其他来源均不可调用该命令。客户端标记、禁用右键、通知放行都在 Rust 侧完成；
 
 ## 壳的行为
 
@@ -55,6 +61,7 @@ huixiang-win/
 | 桌面通知 | 同上，仅 `main` 窗口的 `PermissionKind::Notifications` 自动 Allow；远程页面可直接使用 `Notification` |
 | 客户端标记 | `initialization_script` 注入 `window.__HUIXIANG_CLIENT__ = { version, platform: 'windows' }`（版本取 Cargo 包版本），网页版不受影响 |
 | 右键菜单 | `initialization_script` 捕获并 `preventDefault()` `contextmenu`，仅客户端窗口生效；不拦截键盘事件，Ctrl+V 粘贴正常 |
+| 说话头像浮窗 | 注入到网页的桥接脚本观察 `.sh-member.talking`，取 `.sh-member-name` 昵称与头像 `img`（相对地址按页面地址解析）；变化时防抖调用 IPC `set_speaking_users`（最多 5 人、空列表隐藏）。壳在屏幕左侧显示 `speaking-overlay` 浮窗：透明无边框、置顶、不抢焦点、鼠标穿透、跳过任务栏/Alt+Tab、左侧边缘垂直居中（距左 10 逻辑像素）、208×380 逻辑像素，头像是圆形成说话光晕，无头像/加载失败回退首字母色块，昵称按 `textContent` 写入并单行省略；浮窗页面为 `about:blank`，每次更新先重放幂等的初始化脚本再渲染 |
 | 导航 | 与入口同源（协议+主机+端口）放行；站外 http/https/mailto 用系统默认浏览器打开并取消应用内导航 |
 | `window.open` / `target="_blank"` | 一律用系统浏览器打开并拒绝在壳内新开窗口（`NewWindowResponse::Deny`） |
 | 数据持久化 | WebView2 默认用户数据目录，登录态与浏览器类似保存在本地 |
@@ -80,15 +87,19 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 
 - `HUIXIANG_URL`：覆盖入口地址（例如 `http://localhost:5173` 对接本地前端）。
 - `HUIXIANG_DEBUG_PORT`：为 WebView2 打开远程调试端口（如 `9222`），仅在本地排查/自动化验证时使用，不要在正式使用中设置。
+- `HUIXIANG_WEBVIEW_DATA_DIR`：为 WebView2 指定独立用户数据目录（自动化验证/排查用，避免污染正式登录态）。
 
 ## 实测方法
 
 ```bash
 node scripts/verify-cdp.mjs            # 启动 exe → 检查页面 URL/标题 → 测麦克风 → 测屏幕共享 → 截图 → 结束进程
 node scripts/verify-cdp.mjs --skip-display --test-notification   # 跳过屏幕共享，额外测试一条桌面通知
+node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 exe → 注入 talking 成员 → 校验浮窗显示/位置/样式/穿透/最多 5 人/隐藏与截图
 ```
 
 脚本通过 `HUIXIANG_DEBUG_PORT` 让 Rust 侧为 WebView2 追加 `--remote-debugging-port=<port>`，再用 CDP 读取页面信息并调用 `getUserMedia` / `getDisplayMedia`、检查客户端标记/右键/通知权限；不会移动鼠标或键盘。实测结果见下文与 `docs/verification/`。
+
+浮窗实测脚本用 `HUIXIANG_WEBVIEW_DATA_DIR` 隔离 WebView2 数据目录，注入 `.sh-member.talking` 假成员（CDP 先调用 `set_speaking_users` 验证 IPC 权限，再验证网页桥接的 DOM 观察），并用 `scripts/win-overlay-probe.ps1` 在 Win32 侧校验浮窗窗口样式/置顶/不抢焦点/鼠标穿透/位置尺寸，同时保存浮窗截图到 `docs/verification/speaking-overlay.png`（2 人）与 `speaking-overlay-5.png`（7 个 talking 成员时只显示 5 人）；全程不移动鼠标、不抢前台。
 
 ## 实测结果（2026-12-26，本机）
 
@@ -148,6 +159,16 @@ node scripts/verify-cdp.mjs --skip-display --test-notification   # 跳过屏幕�
 - 构建（Tauri CLI 2.13.1 / tauri 2.13.1）：`cargo test` 6 个测试通过；`cargo check` 通过；release 构建成功，产出 `huixiang_0.1.2_x64-setup.exe` 与同名 `.sig`，主程序为 `huixiang.exe`。
 - 运行时（`node scripts/verify-cdp.mjs --skip-display`）：窗口标题「回响」、实际加载 `https://ts.xinmouren.cn/`、`window.__HUIXIANG_CLIENT__` 为 `{ version: "0.1.2", platform: "windows" }`、麦克风采集成功。
 - 升级链备注：Tauri NSIS 的安装目录与卸载注册表项按 `productName` 生成（`%LOCALAPPDATA%\<productName>`、`Software\Microsoft\Windows\CurrentVersion\Uninstall\<productName>`）。从 0.1.1 自动更新到 0.1.2 时，新安装会落到 `%LOCALAPPDATA%\huixiang`，旧版的 `回响` 目录与卸载项不会自动删除（不影响运行与后续更新，可在「应用和功能」里手动卸载旧的「回响」项）。应用标识与签名公钥未变，updater 仍能完成发现新版本、下载校验与安装重启。
+
+## 实测结果（2026-12-27，0.1.2，说话头像浮窗，本机）
+
+- 实现：网页侧桥接脚本由 `client_init_script` 注入，用 `MutationObserver` 观察 `.sh-member.talking`，取 `.sh-member-name` 昵称与头像 `img`（相对地址按页面地址解析），防抖后调用 IPC `set_speaking_users`（最多 5 人，空列表隐藏）。壳侧 `speaking_overlay.rs` 创建 `speaking-overlay` 浮窗（`about:blank` + 初始化脚本渲染），并注册 `set_speaking_users` 命令清洗输入；昵称只用 `textContent` 写入，头像只接受 http/https 绝对地址。
+- 权限（最小化）：`permissions/speaking.toml` 只放行 `set_speaking_users` 一个命令；`capabilities/speaking.json` 只对 `main` 窗口生效，`remote.urls` 精确为 `["https://ts.xinmouren.cn"]`，权限仅 `allow-set-speaking-users`。**实测发现**：Tauri CLI 发布构建启用 `custom-protocol` feature 后，`get_app_url()` 返回 `frontendDist`（`https://ts.xinmouren.cn`）使 `is_local_url` 判为本地上下文，若 `local: false` 会在 release 下报 `Command set_speaking_users not allowed by ACL`（debug 下 `cargo build` 不启用该 feature，走 remote 判定所以能通过）；因此 capability 同时声明 `local: true` 与精确 remote URL（开发构建走 remote 规则，生产构建走 local 规则），其他窗口/来源仍无法调用。
+- 窗口样式：tao 创建顶层窗口时总会带 `WS_EX_APPWINDOW`，`skip_taskbar` 只调用 `ITaskbarList::DeleteTab`；且 `show()` 会按缓存窗口标志重放扩展样式。壳在创建后与每次 `show()` 后调用 `GetWindowLongPtrW/SetWindowLongPtrW/SetWindowPos`（`windows-sys`，仅 Windows target）设置 `WS_EX_TOOLWINDOW`、清除 `WS_EX_APPWINDOW`，浮窗不在任务栏与 Alt+Tab 中出现。
+- 页面脚本：`about:blank` 初始文档加载过快，WebView2 的 `initialization_script`（`AddScriptToExecuteOnDocumentCreated`）可能来不及对首个文档生效（实测浮窗页面 DOM 为空）；`apply_overlay` 每次 `eval` 时先重放带 `__huixiangSpeakingOverlayReady` 守卫的幂等初始化脚本，再调用 `window.__huixiangOverlaySet(json)` 渲染，`about:blank` 页面也能稳定显示头像。
+- 构建与测试：`cargo test` 17 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功产出 `src-tauri/target/release/huixiang.exe`。
+- 实机验证（`node scripts/verify-speaking-overlay.mjs`，release 版 `huixiang.exe`，独立 WebView2 数据目录）：**15/15 项通过**——页面为 `https://ts.xinmouren.cn/` 且注入脚本已运行；初始无说话人时浮窗隐藏；远程页面调用 `set_speaking_users` 返回 `ok`；注入 `.sh-member.talking` 后浮窗显示；窗口样式 `topmost=true, toolwindow=true, appwindow=false, layered=true, noactivate=true, transparent=true`；前台窗口不是浮窗（不抢焦点）；窗口位置 `left=10px`（逻辑 10px，距屏幕左边缘）、垂直居中（centerY=720 / 屏幕中心 720）、尺寸 208×380；浮窗中心点命中不是浮窗自身（鼠标穿透生效）；页面 7 个 talking 成员时只渲染 5 人；移除 talking 类后浮窗隐藏；全程未抢焦点。
+- 截图：`docs/verification/speaking-overlay.png`（2 人）与 `docs/verification/speaking-overlay-5.png`（7 个 talking 成员时只显示 5 人）。截图由 Win32 探针在浮窗显示时抓取屏幕对应区域（分层透明窗口 `PrintWindow` 会得到空白图，已做回退）。
 
 ## 已知限制 / TODO
 

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-set-speaking-users"
+description = "允许回响网页版在 main 窗口调用 set_speaking_users 命令，同步正在说话的成员供本地说话头像浮窗显示"
+commands.allow = ["set_speaking_users"]

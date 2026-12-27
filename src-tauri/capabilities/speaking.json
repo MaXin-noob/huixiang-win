@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "speaking-overlay",
+  "description": "说话头像浮窗桥接：仅允许 main 窗口（生产构建下本地上下文即回响网页版 https://ts.xinmouren.cn，开发构建下为远程来源）调用 set_speaking_users",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://ts.xinmouren.cn"]
+  },
+  "local": true,
+  "permissions": ["allow-set-speaking-users"]
+}
