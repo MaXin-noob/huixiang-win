@@ -3,7 +3,7 @@
 Tauri 2 薄壳桌面客户端：**不打包任何前端资源**，直接远程加载回响 Web（<https://ts.xinmouren.cn>）。网页怎么更新，客户端打开就是最新版本；壳只负责窗口、麦克风权限与站外链接的系统浏览器打开。
 
 - 应用标识：`cn.xinmouren.huixiang`
-- 版本：`0.1.2`
+- 版本：`0.1.3`
 - 程序/安装包名：`huixiang`（主程序 `huixiang.exe`，NSIS 安装包 `huixiang_<版本>_x64-setup.exe`）；窗口标题仍为「回响」，应用标识与在线更新配置不变
 - 主窗口：标题「回响」、默认 1280×800、最小 960×600
 - 安装包：NSIS（`src-tauri/target/release/bundle/nsis/`），同时生成 updater 签名（`.sig`）
@@ -80,8 +80,8 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 产物：
 
 - 可执行文件：`src-tauri/target/release/huixiang.exe`
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.2_x64-setup.exe`
-- updater 签名：`huixiang_0.1.2_x64-setup.exe.sig`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.3_x64-setup.exe`
+- updater 签名：`huixiang_0.1.3_x64-setup.exe.sig`
 
 环境变量（仅本地开发/排查）：
 
@@ -136,7 +136,7 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
   私钥与密码只保存在本机/Secrets，不要提交到仓库或写进日志。
 - 发布流程（需发版许可后执行）：
   1. 同步升级 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的版本号；
-  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.2`）；
+  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.3`）；
   3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；
   4. 已安装的旧版客户端启动后约 5 秒检查更新 → 弹窗确认 → 下载安装 → 自动重启。
 - 说明：更新端点是 `releases/latest`（不会指向 draft / prerelease），所以 workflow 中 `releaseDraft: false`、`prerelease: false`；仅网页版内容变更时不需要发客户端新版（壳远程加载网页）。
@@ -169,6 +169,13 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 - 构建与测试：`cargo test` 17 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功产出 `src-tauri/target/release/huixiang.exe`。
 - 实机验证（`node scripts/verify-speaking-overlay.mjs`，release 版 `huixiang.exe`，独立 WebView2 数据目录）：**15/15 项通过**——页面为 `https://ts.xinmouren.cn/` 且注入脚本已运行；初始无说话人时浮窗隐藏；远程页面调用 `set_speaking_users` 返回 `ok`；注入 `.sh-member.talking` 后浮窗显示；窗口样式 `topmost=true, toolwindow=true, appwindow=false, layered=true, noactivate=true, transparent=true`；前台窗口不是浮窗（不抢焦点）；窗口位置 `left=10px`（逻辑 10px，距屏幕左边缘）、垂直居中（centerY=720 / 屏幕中心 720）、尺寸 208×380；浮窗中心点命中不是浮窗自身（鼠标穿透生效）；页面 7 个 talking 成员时只渲染 5 人；移除 talking 类后浮窗隐藏；全程未抢焦点。
 - 截图：`docs/verification/speaking-overlay.png`（2 人）与 `docs/verification/speaking-overlay-5.png`（7 个 talking 成员时只显示 5 人）。截图由 Win32 探针在浮窗显示时抓取屏幕对应区域（分层透明窗口 `PrintWindow` 会得到空白图，已做回退）。
+
+## 实测结果（2026-12-27，0.1.3，本机）
+
+- 版本：0.1.3 为「说话头像浮窗」正式版本（功能与验证见上一节 0.1.2 浮窗实测）；`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 版本统一为 `0.1.3`，updater 配置、签名公钥与应用标识不变。
+- 构建与测试（Tauri CLI 2.13.1 / tauri 2.13.1）：`cargo test` 17 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功产出 `src-tauri/target/release/huixiang.exe`（0.1.3，7,033,344 字节）。
+- 运行时（`node scripts/verify-cdp.mjs --skip-display`）：实际加载 `https://ts.xinmouren.cn/`，标题「回响 · 网页版」，`window.__HUIXIANG_CLIENT__` 为 `{ version: "0.1.3", platform: "windows" }`，麦克风采集成功，右键默认行为已拦截、Ctrl+V 未被拦截、通知权限为 granted。
+- 发布：推送 tag `v0.1.3` 触发 `.github/workflows/release.yml`，产出 `huixiang_0.1.3_x64-setup.exe`、同名 `.sig` 与 `latest.json`（版本 0.1.3）。
 
 ## 已知限制 / TODO
 
