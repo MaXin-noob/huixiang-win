@@ -3,7 +3,8 @@
 Tauri 2 薄壳桌面客户端：**不打包任何前端资源**，直接远程加载回响 Web（<https://ts.xinmouren.cn>）。网页怎么更新，客户端打开就是最新版本；壳只负责窗口、麦克风权限与站外链接的系统浏览器打开。
 
 - 应用标识：`cn.xinmouren.huixiang`
-- 版本：`0.1.1`
+- 版本：`0.1.2`
+- 程序/安装包名：`huixiang`（主程序 `huixiang.exe`，NSIS 安装包 `huixiang_<版本>_x64-setup.exe`）；窗口标题仍为「回响」，应用标识与在线更新配置不变
 - 主窗口：标题「回响」、默认 1280×800、最小 960×600
 - 安装包：NSIS（`src-tauri/target/release/bundle/nsis/`），同时生成 updater 签名（`.sig`）
 - 在线更新：GitHub Releases（`MaXin-noob/huixiang-win`）
@@ -71,9 +72,9 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 
 产物：
 
-- 可执行文件：`src-tauri/target/release/huixiang-win.exe`
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/回响_0.1.1_x64-setup.exe`
-- updater 签名：`回响_0.1.1_x64-setup.exe.sig`
+- 可执行文件：`src-tauri/target/release/huixiang.exe`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.2_x64-setup.exe`
+- updater 签名：`huixiang_0.1.2_x64-setup.exe.sig`
 
 环境变量（仅本地开发/排查）：
 
@@ -124,7 +125,7 @@ node scripts/verify-cdp.mjs --skip-display --test-notification   # 跳过屏幕�
   私钥与密码只保存在本机/Secrets，不要提交到仓库或写进日志。
 - 发布流程（需发版许可后执行）：
   1. 同步升级 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的版本号；
-  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.1`）；
+  2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.2`）；
   3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；
   4. 已安装的旧版客户端启动后约 5 秒检查更新 → 弹窗确认 → 下载安装 → 自动重启。
 - 说明：更新端点是 `releases/latest`（不会指向 draft / prerelease），所以 workflow 中 `releaseDraft: false`、`prerelease: false`；仅网页版内容变更时不需要发客户端新版（壳远程加载网页）。
@@ -140,6 +141,13 @@ node scripts/verify-cdp.mjs --skip-display --test-notification   # 跳过屏幕�
   - 麦克风采集仍成功（1 条音轨，48kHz 单声道）。
 - 在线更新：当前尚无 GitHub Release，启动日志为 `检查更新失败: Could not fetch a valid release JSON from the remote`，属预期（静默失败，不影响使用）；真实「发现新版本 → 确认 → 下载安装 → 重启」链路要在首次发版后才能端到端验证。
 - 排查备注（2026-12-27）：验证时发现本机 WebView2 用户数据目录（`%LOCALAPPDATA%\cn.xinmouren.huixiang\EBWebView`）曾因调试中强杀进程而损坏，启动报 `WebView2 error: ... HRESULT(0x800700AA) "请求的资源在使用中。"`；已把损坏目录改名备份（`EBWebView.broken-20261227`）并重置为全新目录后恢复正常。测试脚本结束时用 `taskkill /PID <pid> /T /F` 树杀，避免遗留 `msedgewebview2.exe` 占用该目录。
+
+## 实测结果（2026-12-27，0.1.2，本机）
+
+- **改名原因**：GitHub Release 上传资产时会剥掉文件名里的非 ASCII 字符，0.1.1 的 `回响_0.1.1_x64-setup.exe` 被存成 `_0.1.1_x64-setup.exe`。0.1.2 起 `tauri.conf.json` 的 `productName` 与 `mainBinaryName` 都改为 `huixiang`，安装包与主程序统一以 `huixiang` 命名；`identifier`（`cn.xinmouren.huixiang`）、窗口标题「回响」、远程 URL、图标与 updater 配置保持不变。
+- 构建（Tauri CLI 2.13.1 / tauri 2.13.1）：`cargo test` 6 个测试通过；`cargo check` 通过；release 构建成功，产出 `huixiang_0.1.2_x64-setup.exe` 与同名 `.sig`，主程序为 `huixiang.exe`。
+- 运行时（`node scripts/verify-cdp.mjs --skip-display`）：窗口标题「回响」、实际加载 `https://ts.xinmouren.cn/`、`window.__HUIXIANG_CLIENT__` 为 `{ version: "0.1.2", platform: "windows" }`、麦克风采集成功。
+- 升级链备注：Tauri NSIS 的安装目录与卸载注册表项按 `productName` 生成（`%LOCALAPPDATA%\<productName>`、`Software\Microsoft\Windows\CurrentVersion\Uninstall\<productName>`）。从 0.1.1 自动更新到 0.1.2 时，新安装会落到 `%LOCALAPPDATA%\huixiang`，旧版的 `回响` 目录与卸载项不会自动删除（不影响运行与后续更新，可在「应用和功能」里手动卸载旧的「回响」项）。应用标识与签名公钥未变，updater 仍能完成发现新版本、下载校验与安装重启。
 
 ## 已知限制 / TODO
 

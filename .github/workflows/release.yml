@@ -1,7 +1,7 @@
 name: Release
 
 # 推送 v* 标签时构建 Windows NSIS 安装包、生成 updater 签名与 latest.json 并发布 GitHub Release。
-# 标签必须与 package.json / tauri.conf.json / Cargo.toml 中的版本一致，例如 v0.1.1。
+# 标签必须与 package.json / tauri.conf.json / Cargo.toml 中的版本一致，例如 v0.1.2。
 # 需要在仓库 Settings → Secrets and variables → Actions 配置：
 #   TAURI_SIGNING_PRIVATE_KEY          updater 签名私钥（完整内容或文件路径）
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD 私钥密码

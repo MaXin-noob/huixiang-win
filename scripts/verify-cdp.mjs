@@ -26,7 +26,7 @@ function arg(name, fallback) {
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback
 }
 const port = Number(arg('port', '9222'))
-const exe = resolve(arg('exe', 'src-tauri/target/release/huixiang-win.exe'))
+const exe = resolve(arg('exe', 'src-tauri/target/release/huixiang.exe'))
 const shot = resolve(arg('shot', 'docs/verification/app-home.png'))
 const skipDisplay = args.includes('--skip-display')
 const skipLaunch = args.includes('--no-launch')
