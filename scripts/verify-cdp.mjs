@@ -3,15 +3,17 @@
  * 回响 Windows 客户端实测脚本（通过 WebView2 远程调试端口 CDP）。
  *
  * 用法：
- *   node scripts/verify-cdp.mjs [--exe <path>] [--port 9222] [--shot <png path>] [--skip-display]
+ *   node scripts/verify-cdp.mjs [--exe <path>] [--port 9222] [--shot <png path>] [--skip-display] [--test-notification]
  *
  * 做的事：
  *   1. 以 HUIXIANG_DEBUG_PORT 启动打包后的 exe（Rust 侧会为 WebView2 打开远程调试端口）；
  *   2. 读取页面 location / title / body 文本，确认实际加载的是 ts.xinmouren.cn；
- *   3. 实测 navigator.mediaDevices.getUserMedia({audio:true})（麦克风权限）；
- *   4. 实测 navigator.mediaDevices.getDisplayMedia({video:true})（屏幕共享，默认带 8s 超时，--skip-display 跳过）；
- *   5. 用 Page.captureScreenshot 保存页面截图；
- *   6. 结束进程。
+ *   3. 检查客户端注入标记 window.__HUIXIANG_CLIENT__、右键菜单拦截与 Ctrl+V 未被拦截；
+ *   4. 检查桌面通知权限（--test-notification 时额外弹出并关闭一条测试通知）；
+ *   5. 实测 navigator.mediaDevices.getUserMedia({audio:true})（麦克风权限）；
+ *   6. 实测 navigator.mediaDevices.getDisplayMedia({video:true})（屏幕共享，默认带 8s 超时，--skip-display 跳过）；
+ *   7. 用 Page.captureScreenshot 保存页面截图；
+ *   8. 结束进程。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
@@ -28,6 +30,7 @@ const exe = resolve(arg('exe', 'src-tauri/target/release/huixiang-win.exe'))
 const shot = resolve(arg('shot', 'docs/verification/app-home.png'))
 const skipDisplay = args.includes('--skip-display')
 const skipLaunch = args.includes('--no-launch')
+const testNotification = args.includes('--test-notification')
 
 if (!existsSync(exe)) {
   console.error(`找不到 exe: ${exe}`)
@@ -134,6 +137,7 @@ try {
       title: document.title,
       readyState: document.readyState,
       bodyText: (document.body?.innerText ?? '').slice(0, 300),
+      clientMarker: window.__HUIXIANG_CLIENT__ ?? null,
       tauriInternals: typeof window.__TAURI_INTERNALS__,
       hasGetUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
       hasGetDisplayMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia),
@@ -143,6 +147,53 @@ try {
     await sleep(500)
   }
   console.log('[page]', JSON.stringify(info, null, 2))
+
+  const contextMenu = await cdp.evaluate(`(() => {
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window });
+    const target = document.body ?? document.documentElement;
+    const dispatchResult = target.dispatchEvent(ev);
+    const input = document.createElement('input');
+    input.type = 'text';
+    document.body.appendChild(input);
+    const keyEv = new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true, bubbles: true, cancelable: true });
+    const keyDispatchResult = input.dispatchEvent(keyEv);
+    input.remove();
+    return {
+      contextMenuDefaultPrevented: ev.defaultPrevented,
+      contextMenuDispatchResult: dispatchResult,
+      ctrlVDefaultPrevented: keyEv.defaultPrevented,
+      ctrlVDispatchResult: keyDispatchResult
+    };
+  })()`)
+  console.log('[contextmenu+paste]', JSON.stringify(contextMenu))
+
+  const notify = await cdp.evaluate(`(async () => {
+    if (!('Notification' in window)) return { supported: false };
+    const before = Notification.permission;
+    let requested = before;
+    if (before === 'default') {
+      try {
+        requested = await Notification.requestPermission();
+      } catch (e) {
+        requested = 'error: ' + e.name + ': ' + e.message;
+      }
+    }
+    return { supported: true, before, requested, after: Notification.permission };
+  })()`)
+  console.log('[notification]', JSON.stringify(notify))
+  if (testNotification) {
+    const shown = await cdp.evaluate(`(() => {
+      if (!('Notification' in window) || Notification.permission !== 'granted') return { shown: false, reason: 'permission=' + (typeof Notification === 'undefined' ? 'unsupported' : Notification.permission) };
+      try {
+        const note = new Notification('回响客户端通知测试', { body: '如果你看到这条通知，说明桌面通知可用' });
+        setTimeout(() => { try { note.close(); } catch {} }, 3000);
+        return { shown: true };
+      } catch (e) {
+        return { shown: false, reason: e.name + ': ' + e.message };
+      }
+    })()`)
+    console.log('[notification-test]', JSON.stringify(shown))
+  }
 
   const devices = await cdp.evaluate(`navigator.mediaDevices.enumerateDevices().then(ds => ds.map(d => ({ kind: d.kind, label: d.label })))`)
   console.log('[devices]', JSON.stringify(devices))
