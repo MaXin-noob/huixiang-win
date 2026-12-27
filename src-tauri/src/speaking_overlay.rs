@@ -1,35 +1,41 @@
-//! 说话头像浮窗：网页版把「当前说话成员」同步给壳，壳在屏幕最左侧显示置顶头像浮窗。
+//! 说话头像浮窗：网页版把「当前说话成员」同步给壳，壳在屏幕边缘显示置顶头像浮窗。
 //!
 //! 数据流：
 //!   网页（仅 `https://ts.xinmouren.cn`）观察 `.sh-member.talking` → IPC `set_speaking_users`
 //!   → 清洗后的成员列表 → 浮窗页面（`about:blank` + 初始化脚本）渲染头像并显示窗口；
 //!   列表为空时隐藏浮窗。
 //!
+//! 用户可在客户端设置里调整浮窗开关、最多显示人数（1–10）、贴靠边缘（左/右）与尺寸档位
+//! （小/中/大），修改即时生效（见 `refresh_overlay`）。
+//!
 //! 安全约束：
 //! - IPC 权限只授予 `main` 窗口：生产构建下 Tauri 把 `frontendDist` 指向的
 //!   `https://ts.xinmouren.cn` 判定为本地上下文，开发构建下判定为远程来源，因此
 //!   capability 同时允许 local 与 remote `https://ts.xinmouren.cn`（见 capabilities/speaking.json）；
-//! - 用户名只作为 `textContent` 写入浮窗，头像只接受 http/https 绝对地址，最多 5 人。
+//! - 用户名只作为 `textContent` 写入浮窗，头像只接受 http/https 绝对地址。
 
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, PhysicalPosition, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use std::path::Path;
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
+
+use crate::settings::{
+    OverlayPosition, OverlaySettings, OverlaySize, MAX_OVERLAY_USERS, MIN_OVERLAY_USERS,
+};
 
 /// 浮窗窗口 label。
 pub(crate) const OVERLAY_LABEL: &str = "speaking-overlay";
 
-/// 浮窗逻辑尺寸（宽 × 高），与 KUKO 保持一致：足够垂直居中显示 5 个头像。
-const OVERLAY_WIDTH: f64 = 208.0;
-const OVERLAY_HEIGHT: f64 = 380.0;
+/// 浮窗距屏幕边缘的逻辑像素距离。
+const OVERLAY_EDGE_MARGIN: f64 = 10.0;
 
-/// 浮窗距屏幕左边缘的逻辑像素距离。
-const OVERLAY_LEFT_MARGIN: f64 = 10.0;
-
-/// 浮窗最多显示的说话人数。
-const MAX_SPEAKING_USERS: usize = 5;
+/// 浮窗上下内边距（逻辑像素）。
+const OVERLAY_VERTICAL_PADDING: f64 = 8.0;
 
 /// 昵称最大字符数（超出截断，避免浮窗被超长昵称撑破）。
 const MAX_NAME_CHARS: usize = 32;
@@ -37,23 +43,137 @@ const MAX_NAME_CHARS: usize = 32;
 /// 头像地址最大长度。
 const MAX_AVATAR_LEN: usize = 2048;
 
+/// 浮窗逻辑几何与排版参数（由设置里的尺寸档位/边缘/人数换算而来）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OverlayMetrics {
+    /// 浮窗逻辑宽度。
+    pub width: f64,
+    /// 浮窗逻辑高度（至少能容纳 `max_users` 个条目）。
+    pub height: f64,
+    /// 头像（含外圈）逻辑尺寸。
+    pub avatar_size: f64,
+    /// 单个条目逻辑高度。
+    pub item_height: f64,
+    /// 条目间距。
+    pub gap: f64,
+    /// 昵称字号。
+    pub font_size: f64,
+    /// 昵称最大宽度。
+    pub name_max: f64,
+    /// 左侧内边距（按贴靠方向取值）。
+    pub pad_left: f64,
+    /// 右侧内边距（按贴靠方向取值）。
+    pub pad_right: f64,
+    /// 是否贴靠右边缘。
+    pub right_aligned: bool,
+    /// 最多显示人数。
+    pub max_users: usize,
+}
+
+impl OverlayMetrics {
+    /// 逻辑尺寸换算到物理像素。
+    pub(crate) fn physical_size(&self, scale_factor: f64) -> (u32, u32) {
+        (
+            (self.width * scale_factor).round().max(1.0) as u32,
+            (self.height * scale_factor).round().max(1.0) as u32,
+        )
+    }
+
+    /// 传给浮窗页面的配置 JSON。
+    pub(crate) fn script_config(&self) -> OverlayScriptConfig {
+        OverlayScriptConfig {
+            max_users: self.max_users,
+            position: if self.right_aligned { "right" } else { "left" },
+            avatar_size: self.avatar_size,
+            item_height: self.item_height,
+            gap: self.gap,
+            font_size: self.font_size,
+            name_max: self.name_max,
+            pad_left: self.pad_left,
+            pad_right: self.pad_right,
+        }
+    }
+}
+
+/// 注入浮窗脚本的配置对象（camelCase）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OverlayScriptConfig {
+    pub max_users: usize,
+    pub position: &'static str,
+    pub avatar_size: f64,
+    pub item_height: f64,
+    pub gap: f64,
+    pub font_size: f64,
+    pub name_max: f64,
+    pub pad_left: f64,
+    pub pad_right: f64,
+}
+
+/// 根据浮窗设置计算逻辑几何与排版参数。
+pub(crate) fn overlay_metrics(settings: &OverlaySettings) -> OverlayMetrics {
+    let max_users = settings.max_users.clamp(MIN_OVERLAY_USERS, MAX_OVERLAY_USERS) as usize;
+    let (width, base_height, avatar_size, item_height, gap, font_size, name_max, pad): (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) = match settings.size {
+            OverlaySize::Small => (168.0, 300.0, 22.0, 22.0, 3.0, 10.0, 98.0, 20.0),
+            OverlaySize::Medium => (208.0, 380.0, 29.0, 29.0, 4.0, 12.0, 132.0, 20.0),
+            OverlaySize::Large => (256.0, 460.0, 38.0, 38.0, 5.0, 15.0, 166.0, 22.0),
+        };
+    // 高度按人数动态兜底，确保 max_users 个条目不会被裁剪（基础高度本来就够 10 人）。
+    let needed = OVERLAY_VERTICAL_PADDING * 2.0
+        + item_height * max_users as f64
+        + gap * (max_users.saturating_sub(1)) as f64;
+    let height = base_height.max(needed.ceil());
+    let right_aligned = settings.position == OverlayPosition::Right;
+    let (pad_left, pad_right) = if right_aligned {
+        (4.0, pad)
+    } else {
+        (pad, 4.0)
+    };
+    OverlayMetrics {
+        width,
+        height,
+        avatar_size,
+        item_height,
+        gap,
+        font_size,
+        name_max,
+        pad_left,
+        pad_right,
+        right_aligned,
+        max_users,
+    }
+}
+
 /// 注入到主窗口页面的桥接脚本：观察网页里的说话成员并上报给壳。
 ///
 /// 只读取成员行里的昵称与头像地址，不做任何 DOM 修改；`invoke` 失败时静默忽略
 /// （例如开发期用 HUIXIANG_URL 覆盖成非白名单来源时）。
+///
+/// 上报人数上限由 `window.__huixiangBridgeMaxUsers`（初始化脚本里按设置写入）控制，
+/// 运行中可通过 `window.__huixiangSetMaxUsers(n)` 调整。
 pub(crate) const BRIDGE_INIT_SCRIPT: &str = r#"
 ;(function () {
   'use strict';
   if (window.__huixiangSpeakingBridgeStarted) return;
   window.__huixiangSpeakingBridgeStarted = true;
-  var MAX_USERS = 5;
+  var HARD_MAX = 10;
+  var currentMax = Math.min(HARD_MAX, Math.max(1, Number(window.__huixiangBridgeMaxUsers) || 5));
   var lastKey = null;
   var scheduled = false;
   function collect() {
     var nodes = document.querySelectorAll('.sh-member.talking');
     var seen = Object.create(null);
     var users = [];
-    for (var i = 0; i < nodes.length && users.length < MAX_USERS; i++) {
+    for (var i = 0; i < nodes.length && users.length < currentMax; i++) {
       var node = nodes[i];
       var nameNode = node.querySelector('.sh-member-name');
       var name = nameNode ? String(nameNode.textContent || '').trim() : '';
@@ -127,13 +247,21 @@ pub(crate) const BRIDGE_INIT_SCRIPT: &str = r#"
       } catch (e) {}
     });
   }
+  window.__huixiangSetMaxUsers = function (n) {
+    var next = Math.min(HARD_MAX, Math.max(1, Number(n) || 1));
+    if (next === currentMax) return;
+    currentMax = next;
+    lastKey = null;
+    schedule();
+  };
   if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start);
 })();
 "#;
 
 /// 浮窗页面初始化脚本：在 `about:blank` 里构建透明浮窗的 DOM/样式，并暴露
-/// `window.__huixiangOverlaySet(users)` 供 Rust 侧 `eval` 更新头像列表。
+/// `window.__huixiangOverlayApply(config, users)` / `window.__huixiangOverlaySet(users)`
+/// 供 Rust 侧 `eval` 更新配置与头像列表。
 pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
 ;(function () {
   'use strict';
@@ -141,7 +269,18 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
   window.__huixiangSpeakingOverlayReady = true;
   var pending = [];
   var root = null;
+  var maxUsers = 5;
+  var rightAligned = false;
+  var currentConfig = null;
   var PALETTE = ['#16a085', '#2b90d9', '#e67e22', '#8e44ad', '#c0392b', '#d35400', '#1abc9c'];
+  function clampUsers(value) {
+    var n = Number(value);
+    if (!isFinite(n)) return 5;
+    n = Math.round(n);
+    if (n < 1) n = 1;
+    if (n > 10) n = 10;
+    return n;
+  }
   function colorFor(name) {
     var hash = 0;
     for (var i = 0; i < name.length; i++) {
@@ -180,7 +319,7 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
       return;
     }
     root.textContent = '';
-    var list = Array.isArray(users) ? users.slice(0, 5) : [];
+    var list = Array.isArray(users) ? users.slice(0, maxUsers) : [];
     for (var i = 0; i < list.length; i++) {
       var user = list[i] || {};
       var item = document.createElement('div');
@@ -196,6 +335,30 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
       root.appendChild(item);
     }
     root.style.display = list.length ? 'flex' : 'none';
+  }
+  function applyConfig(config) {
+    if (!config || typeof config !== 'object') return;
+    currentConfig = config;
+    maxUsers = clampUsers(config.maxUsers);
+    rightAligned = config.position === 'right';
+    var rootEl = document.documentElement;
+    if (rootEl && rootEl.style && rootEl.style.setProperty) {
+      var vars = {
+        '--so-avatar-size': Number(config.avatarSize) || 29,
+        '--so-item-height': Number(config.itemHeight) || 29,
+        '--so-gap': Number(config.gap) || 4,
+        '--so-font': Number(config.fontSize) || 12,
+        '--so-name-max': Number(config.nameMax) || 132,
+        '--so-pad-left': Number(config.padLeft) || 20,
+        '--so-pad-right': Number(config.padRight) || 4
+      };
+      for (var key in vars) {
+        rootEl.style.setProperty(key, String(vars[key]) + 'px');
+      }
+    }
+    if (root) {
+      root.classList.toggle('so-right', rightAligned);
+    }
   }
   function build() {
     if (root) return;
@@ -217,8 +380,8 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
         flex-direction: column;
         align-items: flex-start;
         justify-content: center;
-        gap: 4px;
-        padding: 8px 4px 8px 20px;
+        gap: var(--so-gap, 4px);
+        padding: 8px var(--so-pad-right, 4px) 8px var(--so-pad-left, 20px);
         overflow: hidden;
         pointer-events: none;
         user-select: none;
@@ -226,22 +389,29 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
         cursor: default;
         font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
       }
+      .so-root.so-right {
+        align-items: flex-end;
+      }
       .so-item {
         display: flex;
         align-items: center;
         gap: 6px;
-        height: 29px;
+        height: var(--so-item-height, 29px);
         opacity: 0;
         transform: translateX(-8px);
         animation: so-item-in 0.22s ease-out forwards;
+      }
+      .so-root.so-right .so-item {
+        flex-direction: row;
+        transform: translateX(8px);
       }
       @keyframes so-item-in {
         to { opacity: 1; transform: translateX(0); }
       }
       .so-avatar-wrap {
         flex: 0 0 auto;
-        width: 29px;
-        height: 29px;
+        width: var(--so-avatar-size, 29px);
+        height: var(--so-avatar-size, 29px);
         border-radius: 50%;
         padding: 2px;
         background: rgba(8, 20, 30, 0.28);
@@ -271,15 +441,15 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
         justify-content: center;
         color: #fff;
         font-weight: 700;
-        font-size: 13px;
+        font-size: calc(var(--so-avatar-size, 29px) * 0.45);
         line-height: 1;
       }
       .so-name {
-        max-width: 132px;
+        max-width: var(--so-name-max, 132px);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
-        font-size: 12px;
+        font-size: var(--so-font, 12px);
         font-weight: 600;
         line-height: 16px;
         color: #fff;
@@ -297,9 +467,10 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
     document.head.appendChild(style);
     root = document.createElement('div');
     root.id = 'hx-speaking-overlay';
-    root.className = 'so-root';
+    root.className = 'so-root' + (rightAligned ? ' so-right' : '');
     root.style.display = 'none';
     document.body.appendChild(root);
+    if (currentConfig) applyConfig(currentConfig);
     var initial = pending;
     pending = [];
     render(initial);
@@ -310,6 +481,13 @@ pub(crate) const OVERLAY_INIT_SCRIPT: &str = r#"
     build();
   }
   window.__huixiangOverlaySet = function (users) { render(users); };
+  window.__huixiangOverlayApply = function (config, users) {
+    applyConfig(config);
+    render(users);
+  };
+  window.__huixiangOverlayState = function () {
+    return { maxUsers: maxUsers, right: rightAligned, count: root ? root.children.length : 0 };
+  };
 })();
 "#;
 
@@ -326,13 +504,24 @@ pub(crate) struct SpeakingUser {
 #[derive(Default)]
 pub(crate) struct SpeakingOverlayState {
     users: Mutex<Vec<SpeakingUser>>,
+    last_max_users: Mutex<usize>,
+}
+
+impl SpeakingOverlayState {
+    pub(crate) fn snapshot(&self) -> Vec<SpeakingUser> {
+        self.users
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 /// 清洗网页上报的说话成员：
 /// - 昵称去首尾空白、截断到 32 字符，空昵称丢弃；
 /// - 头像必须是 http/https 绝对地址，非法地址丢弃（浮窗显示首字母色块）；
-/// - 按 (昵称, 头像) 去重，最多保留 5 人。
-pub(crate) fn sanitize_speaking_users(users: Vec<SpeakingUser>) -> Vec<SpeakingUser> {
+/// - 按 (昵称, 头像) 去重，最多保留 `max_users` 人（1–10）。
+pub(crate) fn sanitize_speaking_users(users: Vec<SpeakingUser>, max_users: usize) -> Vec<SpeakingUser> {
+    let limit = max_users.clamp(MIN_OVERLAY_USERS as usize, MAX_OVERLAY_USERS as usize);
     let mut result: Vec<SpeakingUser> = Vec::new();
     for user in users {
         let name: String = user.name.trim().chars().take(MAX_NAME_CHARS).collect();
@@ -348,7 +537,7 @@ pub(crate) fn sanitize_speaking_users(users: Vec<SpeakingUser>) -> Vec<SpeakingU
             continue;
         }
         result.push(SpeakingUser { name, avatar });
-        if result.len() >= MAX_SPEAKING_USERS {
+        if result.len() >= limit {
             break;
         }
     }
@@ -368,43 +557,46 @@ fn sanitize_avatar(raw: &str) -> String {
     }
 }
 
-/// 计算浮窗在显示器上的位置：左边缘 `10 * scale_factor` 屏幕像素，垂直居中。
-fn left_center_position(
+/// 计算浮窗在显示器上的位置：贴靠左/右边缘 `10 * scale_factor` 屏幕像素，垂直居中。
+pub(crate) fn overlay_position_in_monitor(
     monitor_position: (i32, i32),
     monitor_size: (u32, u32),
     overlay_size: (u32, u32),
     scale_factor: f64,
+    position: OverlayPosition,
 ) -> (i32, i32) {
-    let edge = (OVERLAY_LEFT_MARGIN * scale_factor).round() as i32;
-    let x = monitor_position.0 + edge;
-    let y = monitor_position.1
-        + ((monitor_size.1 as i64 - overlay_size.1 as i64) / 2) as i32;
+    let edge = (OVERLAY_EDGE_MARGIN * scale_factor).round() as i32;
+    let x = match position {
+        OverlayPosition::Left => monitor_position.0 + edge,
+        OverlayPosition::Right => {
+            monitor_position.0 + monitor_size.0 as i32 - overlay_size.0 as i32 - edge
+        }
+    };
+    let y = monitor_position.1 + ((monitor_size.1 as i64 - overlay_size.1 as i64) / 2) as i32;
     (x, y)
 }
 
-fn overlay_position(main: &WebviewWindow, overlay: &WebviewWindow) -> Option<PhysicalPosition<i32>> {
+/// 主窗口所在显示器上浮窗的物理位置。
+fn overlay_position(
+    main: &WebviewWindow,
+    metrics: &OverlayMetrics,
+    position: OverlayPosition,
+) -> Option<PhysicalPosition<i32>> {
     let monitor = main
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| main.primary_monitor().ok().flatten())?;
     let scale = monitor.scale_factor();
-    let overlay_size = overlay
-        .inner_size()
-        .map(|size| (size.width, size.height))
-        .unwrap_or_else(|_| {
-            (
-                (OVERLAY_WIDTH * scale).round() as u32,
-                (OVERLAY_HEIGHT * scale).round() as u32,
-            )
-        });
+    let overlay_size = metrics.physical_size(scale);
     let pos = monitor.position();
     let size = monitor.size();
-    let (x, y) = left_center_position(
+    let (x, y) = overlay_position_in_monitor(
         (pos.x, pos.y),
         (size.width, size.height),
         overlay_size,
         scale,
+        position,
     );
     Some(PhysicalPosition::new(x, y))
 }
@@ -419,10 +611,12 @@ pub(crate) fn create_overlay_window(
     browser_args: Option<&str>,
 ) -> tauri::Result<WebviewWindow> {
     let about_blank: Url = "about:blank".parse().expect("about:blank is a valid URL");
+    // 初始尺寸取中等档位基准值；真正的大小会在 apply_overlay 时按设置调整。
+    let initial = overlay_metrics(&OverlaySettings::default());
     let mut builder =
         WebviewWindowBuilder::new(app, OVERLAY_LABEL, WebviewUrl::External(about_blank))
         .title("回响说话浮窗")
-        .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+        .inner_size(initial.width, initial.height)
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -484,21 +678,42 @@ fn apply_toolwindow_style(window: &WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_toolwindow_style(_window: &WebviewWindow) {}
 
-/// 把清洗后的成员列表应用到浮窗：空列表隐藏，非空则定位、渲染并显示。
-fn apply_overlay(app: &AppHandle, users: &[SpeakingUser]) -> Result<(), String> {
+/// 把清洗后的成员列表与浮窗设置应用到浮窗：
+/// - `overlay.enabled == false` 或列表为空 → 隐藏；
+/// - 否则按档位设置尺寸/位置/排版并显示。
+fn apply_overlay(
+    app: &AppHandle,
+    users: &[SpeakingUser],
+    settings: &OverlaySettings,
+) -> Result<(), String> {
     let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) else {
         return Ok(());
     };
-    let json = serde_json::to_string(users).map_err(|err| err.to_string())?;
+    if !settings.enabled {
+        overlay.hide().map_err(|err| err.to_string())?;
+        return Ok(());
+    }
+    let metrics = overlay_metrics(settings);
+    let config = serde_json::to_string(&metrics.script_config()).map_err(|err| err.to_string())?;
+    let users_json = serde_json::to_string(users).map_err(|err| err.to_string())?;
     overlay
-        .eval(overlay_render_script(&json))
+        .eval(overlay_render_script(&config, &users_json))
         .map_err(|err| err.to_string())?;
     if users.is_empty() {
         overlay.hide().map_err(|err| err.to_string())?;
         return Ok(());
     }
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|main| main.current_monitor().ok().flatten())
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1.0);
+    let (width, height) = metrics.physical_size(scale);
+    overlay
+        .set_size(PhysicalSize::new(width, height))
+        .map_err(|err| err.to_string())?;
     if let Some(main) = app.get_webview_window("main") {
-        if let Some(position) = overlay_position(&main, &overlay) {
+        if let Some(position) = overlay_position(&main, &metrics, settings.position) {
             overlay
                 .set_position(position)
                 .map_err(|err| err.to_string())?;
@@ -512,29 +727,48 @@ fn apply_overlay(app: &AppHandle, users: &[SpeakingUser]) -> Result<(), String> 
     Ok(())
 }
 
-/// 生成注入浮窗页面的脚本：先重放幂等的初始化脚本，再设置头像列表。
+/// 读取当前设置与说话成员，重新应用浮窗（设置变更后调用，让开关/人数/位置/尺寸即时生效）。
+pub(crate) fn refresh_overlay(app: &AppHandle) {
+    let state = app.state::<crate::AppState>();
+    let settings = state.settings_snapshot();
+    let users = app.state::<SpeakingOverlayState>().snapshot();
+    let max_users = settings.overlay.max_users as usize;
+    let sanitized = sanitize_speaking_users(users, max_users);
+    if let Err(err) = apply_overlay(app, &sanitized, &settings.overlay) {
+        eprintln!("[huixiang-win] 应用说话浮窗设置失败: {err}");
+    }
+}
+
+/// 生成注入浮窗页面的脚本：先重放幂等的初始化脚本，再应用配置与头像列表。
 ///
 /// `about:blank` 初始文档加载极快，WebView2 的初始化脚本（AddScriptToExecuteOnDocumentCreated）
 /// 可能在文档创建后才注册，导致浮窗页面里没有 `__huixiangOverlaySet`。这里每次先重放
 /// 带 `__huixiangSpeakingOverlayReady` 守卫的初始化脚本，再调用渲染函数。
-fn overlay_render_script(users_json: &str) -> String {
-    let mut script =
-        String::with_capacity(OVERLAY_INIT_SCRIPT.len() + users_json.len() + 96);
+fn overlay_render_script(config_json: &str, users_json: &str) -> String {
+    let mut script = String::with_capacity(
+        OVERLAY_INIT_SCRIPT.len() + config_json.len() + users_json.len() + 120,
+    );
     script.push_str(OVERLAY_INIT_SCRIPT);
-    script.push_str("\nwindow.__huixiangOverlaySet && window.__huixiangOverlaySet(");
+    script.push_str("\nwindow.__huixiangOverlayApply && window.__huixiangOverlayApply(");
+    script.push_str(config_json);
+    script.push_str(",");
     script.push_str(users_json);
     script.push_str(");");
     script
 }
 
-/// 网页通过 IPC 调用：上报当前正在说话的成员（最多 5 人，空列表表示无人说话）。
+/// 网页通过 IPC 调用：上报当前正在说话的成员（人数上限取自设置里的 overlay.maxUsers，
+/// 空列表表示无人说话）。
 #[tauri::command]
 pub(crate) fn set_speaking_users(
     app: AppHandle,
     state: tauri::State<'_, SpeakingOverlayState>,
     users: Vec<SpeakingUser>,
 ) -> Result<(), String> {
-    let users = sanitize_speaking_users(users);
+    let app_state = app.state::<crate::AppState>();
+    let settings = app_state.settings_snapshot();
+    let max_users = settings.overlay.max_users as usize;
+    let users = sanitize_speaking_users(users, max_users);
     {
         let mut guard = state
             .users
@@ -542,7 +776,11 @@ pub(crate) fn set_speaking_users(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = users.clone();
     }
-    apply_overlay(&app, &users)
+    // 顺带记录设置里的人数上限变化，便于后续排查。
+    if let Ok(mut guard) = state.last_max_users.lock() {
+        *guard = max_users;
+    }
+    apply_overlay(&app, &users, &settings.overlay)
 }
 
 #[cfg(test)]
@@ -560,21 +798,28 @@ mod tests {
         serde_json::from_str(value).expect("valid json")
     }
 
+    fn default_overlay() -> OverlaySettings {
+        OverlaySettings::default()
+    }
+
     #[test]
     fn sanitize_trims_names_and_drops_empty() {
-        let users = sanitize_speaking_users(vec![
-            user("  小明  ", ""),
-            user("   ", ""),
-            user("\t\n", "https://ts.xinmouren.cn/a.png"),
-            user("", ""),
-        ]);
+        let users = sanitize_speaking_users(
+            vec![
+                user("  小明  ", ""),
+                user("   ", ""),
+                user("\t\n", "https://ts.xinmouren.cn/a.png"),
+                user("", ""),
+            ],
+            5,
+        );
         assert_eq!(users, vec![user("小明", "")]);
     }
 
     #[test]
     fn sanitize_truncates_long_names() {
         let long = "名".repeat(80);
-        let users = sanitize_speaking_users(vec![user(&long, "")]);
+        let users = sanitize_speaking_users(vec![user(&long, "")], 5);
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].name.chars().count(), MAX_NAME_CHARS);
     }
@@ -601,46 +846,104 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_dedupes_and_caps_at_five() {
+    fn sanitize_dedupes_and_caps_at_limit() {
         let mut input = Vec::new();
         for i in 0..8 {
             input.push(user(&format!("用户{i}"), &format!("https://example.com/{i}.png")));
         }
         // 重复项（昵称 + 头像都相同）只保留一次。
         input.insert(2, user("用户1", "https://example.com/1.png"));
-        let users = sanitize_speaking_users(input);
-        assert_eq!(users.len(), MAX_SPEAKING_USERS);
+        let users = sanitize_speaking_users(input.clone(), 5);
+        assert_eq!(users.len(), 5);
         let names: Vec<&str> = users.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, vec!["用户0", "用户1", "用户2", "用户3", "用户4"]);
+        // 上限跟随设置：10 人时全部保留。
+        assert_eq!(sanitize_speaking_users(input.clone(), 10).len(), 8);
+        // 边界夹紧。
+        assert_eq!(sanitize_speaking_users(input.clone(), 0).len(), 1);
+        assert_eq!(sanitize_speaking_users(input.clone(), 99).len(), 8);
         // 同名不同头像不算重复。
-        let users = sanitize_speaking_users(vec![
-            user("同名", "https://example.com/a.png"),
-            user("同名", "https://example.com/b.png"),
-        ]);
+        let users = sanitize_speaking_users(
+            vec![
+                user("同名", "https://example.com/a.png"),
+                user("同名", "https://example.com/b.png"),
+            ],
+            5,
+        );
         assert_eq!(users.len(), 2);
     }
 
     #[test]
     fn sanitize_empty_list_stays_empty() {
-        assert!(sanitize_speaking_users(vec![]).is_empty());
+        assert!(sanitize_speaking_users(vec![], 5).is_empty());
     }
 
     #[test]
-    fn position_is_left_edge_and_vertically_centered() {
-        // 1920x1080，100% 缩放，浮窗 208x380 → x=10, y=(1080-380)/2=350
+    fn position_is_edge_pinned_and_vertically_centered() {
+        // 左侧：1920x1080，100% 缩放，浮窗 208x380 → x=10, y=(1080-380)/2=350
         assert_eq!(
-            left_center_position((0, 0), (1920, 1080), (208, 380), 1.0),
+            overlay_position_in_monitor(
+                (0, 0),
+                (1920, 1080),
+                (208, 380),
+                1.0,
+                OverlayPosition::Left
+            ),
             (10, 350)
+        );
+        // 右侧：x = 1920 - 208 - 10 = 1702
+        assert_eq!(
+            overlay_position_in_monitor(
+                (0, 0),
+                (1920, 1080),
+                (208, 380),
+                1.0,
+                OverlayPosition::Right
+            ),
+            (1702, 350)
         );
         // 副屏（主屏右侧）：显示器起点 x=1920，缩放 1.5 → 边距 15，浮窗 312x570
         assert_eq!(
-            left_center_position((1920, 0), (2880, 1620), (312, 570), 1.5),
+            overlay_position_in_monitor(
+                (1920, 0),
+                (2880, 1620),
+                (312, 570),
+                1.5,
+                OverlayPosition::Left
+            ),
             (1935, 525)
+        );
+        // 右侧副屏：1920 + 2880 - 312 - 15 = 4473
+        assert_eq!(
+            overlay_position_in_monitor(
+                (1920, 0),
+                (2880, 1620),
+                (312, 570),
+                1.5,
+                OverlayPosition::Right
+            ),
+            (4473, 525)
         );
         // 起点为负坐标的显示器（主屏左侧）也要正确居中。
         assert_eq!(
-            left_center_position((-1920, 120), (1920, 1080), (208, 380), 1.0),
+            overlay_position_in_monitor(
+                (-1920, 120),
+                (1920, 1080),
+                (208, 380),
+                1.0,
+                OverlayPosition::Left
+            ),
             (-1910, 470)
+        );
+        assert_eq!(
+            overlay_position_in_monitor(
+                (-1920, 120),
+                (1920, 1080),
+                (208, 380),
+                1.0,
+                OverlayPosition::Right
+            ),
+            (-218, 470)
         );
     }
 
@@ -654,28 +957,36 @@ mod tests {
         assert!(script.contains("__TAURI_INTERNALS__"));
         assert!(script.contains("set_speaking_users"));
         assert!(script.contains("{ users: users }"));
-        assert!(script.contains("MAX_USERS = 5"));
+        assert!(script.contains("__huixiangBridgeMaxUsers"));
+        assert!(script.contains("__huixiangSetMaxUsers"));
         assert!(script.contains("pagehide"));
     }
 
     #[test]
-    fn overlay_script_renders_safely() {
+    fn overlay_script_applies_config_safely() {
         let script = OVERLAY_INIT_SCRIPT;
         assert!(script.contains("__huixiangOverlaySet"));
+        assert!(script.contains("__huixiangOverlayApply"));
         assert!(script.contains("so-avatar"));
         assert!(script.contains("so-speaking-glow"));
+        assert!(script.contains("so-right"));
+        assert!(script.contains("--so-avatar-size"));
         assert!(script.contains("textContent"));
         // 不把昵称当 HTML 写入。
         assert!(!script.contains("innerHTML"));
     }
 
     #[test]
-    fn render_script_replays_init_and_sets_users() {
-        let payload = r#"[{"name":"a","avatar":""}]"#;
-        let script = overlay_render_script(payload);
+    fn render_script_replays_init_and_applies_config_and_users() {
+        let users = r#"[{"name":"a","avatar":""}]"#;
+        let config = serde_json::to_string(&overlay_metrics(&default_overlay()).script_config())
+            .unwrap();
+        let script = overlay_render_script(&config, users);
         assert!(script.starts_with(OVERLAY_INIT_SCRIPT));
-        assert!(script.contains("window.__huixiangOverlaySet && window.__huixiangOverlaySet("));
-        assert!(script.contains(payload));
+        assert!(script
+            .contains("window.__huixiangOverlayApply && window.__huixiangOverlayApply("));
+        assert!(script.contains(&config));
+        assert!(script.contains(users));
         assert!(script.ends_with(");"));
     }
 
@@ -703,10 +1014,93 @@ mod tests {
     }
 
     #[test]
-    fn overlay_window_config_is_edge_pinned_and_click_through() {
-        // 逻辑尺寸/边距是 KUKO 参考实现的约定值。
-        assert_eq!((OVERLAY_WIDTH, OVERLAY_HEIGHT), (208.0, 380.0));
-        assert_eq!(OVERLAY_LEFT_MARGIN, 10.0);
-        assert_eq!(MAX_SPEAKING_USERS, 5);
+    fn overlay_metrics_default_is_medium_left_208x380() {
+        let settings = default_overlay();
+        let metrics = overlay_metrics(&settings);
+        assert_eq!(metrics.width, 208.0);
+        assert_eq!(metrics.height, 380.0);
+        assert_eq!(metrics.avatar_size, 29.0);
+        assert_eq!(metrics.item_height, 29.0);
+        assert_eq!(metrics.gap, 4.0);
+        assert_eq!(metrics.font_size, 12.0);
+        assert_eq!(metrics.name_max, 132.0);
+        assert_eq!(metrics.max_users, 5);
+        assert!(!metrics.right_aligned);
+        assert_eq!((metrics.pad_left, metrics.pad_right), (20.0, 4.0));
+        let config = metrics.script_config();
+        assert_eq!(config.position, "left");
+        assert_eq!(config.max_users, 5);
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["maxUsers"], 5);
+        assert_eq!(value["avatarSize"], 29.0);
+        assert_eq!(value["itemHeight"], 29.0);
+        assert_eq!(value["fontSize"], 12.0);
+        assert_eq!(value["nameMax"], 132.0);
+        assert_eq!(value["padLeft"], 20.0);
+        assert_eq!(value["padRight"], 4.0);
+        assert_eq!(value["position"], "left");
+    }
+
+    #[test]
+    fn overlay_metrics_scales_with_size_position_and_users() {
+        let mut settings = OverlaySettings {
+            enabled: true,
+            max_users: 10,
+            position: OverlayPosition::Right,
+            size: OverlaySize::Small,
+        };
+        let small = overlay_metrics(&settings);
+        assert_eq!(small.width, 168.0);
+        assert_eq!(small.avatar_size, 22.0);
+        assert_eq!(small.font_size, 10.0);
+        assert_eq!(small.name_max, 98.0);
+        assert_eq!(small.max_users, 10);
+        assert!(small.right_aligned);
+        assert_eq!((small.pad_left, small.pad_right), (4.0, 20.0));
+        assert_eq!(small.script_config().position, "right");
+        // 高度足够容纳 10 人且不被裁剪
+        assert!(small.height >= 16.0 + 10.0 * 22.0 + 9.0 * 3.0);
+        assert_eq!(small.physical_size(1.5), (252, (small.height * 1.5).round() as u32));
+
+        settings.size = OverlaySize::Large;
+        settings.max_users = 1;
+        let large = overlay_metrics(&settings);
+        assert_eq!(large.width, 256.0);
+        assert_eq!(large.avatar_size, 38.0);
+        assert_eq!(large.font_size, 15.0);
+        assert_eq!(large.name_max, 166.0);
+        assert_eq!(large.max_users, 1);
+        assert!(large.height >= 16.0 + 38.0);
+
+        settings.max_users = 0;
+        assert_eq!(overlay_metrics(&settings).max_users, 1);
+        settings.max_users = 99;
+        assert_eq!(overlay_metrics(&settings).max_users, 10);
+    }
+
+    #[test]
+    fn overlay_height_fits_max_users_for_every_size() {
+        for size in [
+            OverlaySize::Small,
+            OverlaySize::Medium,
+            OverlaySize::Large,
+        ] {
+            for max_users in 1..=10u32 {
+                let metrics = overlay_metrics(&OverlaySettings {
+                    enabled: true,
+                    max_users,
+                    position: OverlayPosition::Left,
+                    size,
+                });
+                let needed = OVERLAY_VERTICAL_PADDING * 2.0
+                    + metrics.item_height * max_users as f64
+                    + metrics.gap * (max_users as f64 - 1.0);
+                assert!(
+                    metrics.height >= needed,
+                    "{size:?}/{max_users} 高度 {} 小于所需 {needed}",
+                    metrics.height
+                );
+            }
+        }
     }
 }
