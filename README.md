@@ -3,7 +3,7 @@
 Tauri 2 薄壳桌面客户端：**不打包任何前端资源**，直接远程加载回响 Web（<https://ts.xinmouren.cn>）。网页怎么更新，客户端打开就是最新版本；壳只负责窗口、麦克风权限与站外链接的系统浏览器打开。
 
 - 应用标识：`cn.xinmouren.huixiang`
-- 版本：`0.1.5`
+- 版本：`0.1.6`
 - 程序/安装包名：`huixiang`（主程序 `huixiang.exe`，NSIS 安装包 `huixiang_<版本>_x64-setup.exe`）；窗口标题仍为「回响」，应用标识与在线更新配置不变
 - 主窗口：标题「回响」、默认 1280×800、最小 960×600
 - 安装包：NSIS（`src-tauri/target/release/bundle/nsis/`），同时生成 updater 签名（`.sig`）
@@ -86,8 +86,8 @@ npm run dev          # 开发模式运行（远程加载 ts.xinmouren.cn）
 产物：
 
 - 可执行文件：`src-tauri/target/release/huixiang.exe`
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.4_x64-setup.exe`
-- updater 签名：`huixiang_0.1.5_x64-setup.exe.sig`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/huixiang_0.1.6_x64-setup.exe`
+- updater 签名：`huixiang_0.1.6_x64-setup.exe.sig`
 
 环境变量（仅本地开发/排查）：
 
@@ -147,6 +147,7 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
   3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；
   4. 已安装的旧版客户端启动后约 5 秒检查更新 → 弹窗确认 → 下载安装 → 自动重启。
 - 说明：更新端点是 `releases/latest`（不会指向 draft / prerelease），所以 workflow 中 `releaseDraft: false`、`prerelease: false`；仅网页版内容变更时不需要发客户端新版（壳远程加载网页）。
+- NSIS 安装钩子：`bundle.windows.nsis.installerHooks` 指向 `src-tauri/nsis/installer-hooks.nsh`（UTF-8 with BOM）。用于 0.1.1 旧版升级后旧快捷方式仍指向旧 exe 的问题：迁移 `回响.lnk` 到新 `huixiang.exe`、update 模式补建 `huixiang.lnk`、清理旧 `%LOCALAPPDATA%\回响` 安装目录与旧卸载项（不触碰 `%LOCALAPPDATA%\cn.xinmouren.huixiang` 用户数据）。
 
 ## 实测结果（2026-12-27，0.1.1，本机）
 
@@ -206,6 +207,12 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 - 0.1.5：后台 WebView2 低内存优化（Low 档位）与说话头像浮窗按需创建/空闲销毁，另含浮窗槽位渲染防闪烁与托盘右键菜单上移；版本号在 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 同步为 `0.1.5`，应用标识与更新配置不变。
 - 验证：`cargo test` 50 passed；`cargo check` 通过；`npx tauri build --no-bundle` 成功；内存与浮窗实测见上一节。
 - 发布：推送 tag `v0.1.5` 触发 `.github/workflows/release.yml`，产出 `huixiang_0.1.5_x64-setup.exe`、同名 `.sig` 与 `latest.json`（版本 0.1.5）；latest.json 两个平台 url 为 `https://github.com/MaXin-noob/huixiang-win/releases/download/v0.1.5/...` 直链（非 api.github.com）。
+
+## 实测结果（2026-12-28，0.1.6，本机）
+
+- 0.1.6：修复 0.1.1 旧版升级后旧快捷方式仍指向旧 exe 的问题（`src-tauri/nsis/installer-hooks.nsh` + `tauri.conf.json` 的 `bundle.windows.nsis.installerHooks`）：升级安装时迁移 `回响.lnk`（桌面 + 开始菜单）指向新 `huixiang.exe`，update 模式补建 `huixiang.lnk`，并清理旧 `%LOCALAPPDATA%\回响` 安装目录与旧卸载项（不触碰 `%LOCALAPPDATA%\cn.xinmouren.huixiang` 用户数据）。
+- 验证（完整模拟 0.1.1 → 0.1.6 升级）：静默装 v0.1.1 旧包 → 桌面/开始菜单出现指向 `...\回响\huixiang-win.exe` 的 `回响.lnk` → 用 updater 同款 `/passive /UPDATE` 跑 `huixiang_0.1.6_x64-setup.exe` → `回响.lnk` 目标改为 `...\huixiang\huixiang.exe`、桌面/开始菜单 `huixiang.lnk` 出现、旧 `%LOCALAPPDATA%\回响` 目录与 `Uninstall\回响` 注册表项消失、`Uninstall\huixiang` 升为 0.1.6、用户数据目录 marker 未被删。
+- 构建：`cargo test` 50 passed；`cargo check` 通过；`npx tauri build --bundles nsis` 成功产出 `huixiang_0.1.6_x64-setup.exe`（2.28 MiB）与 `.sig`。
 
 ## 已知限制 / TODO
 
