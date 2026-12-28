@@ -36,6 +36,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwNTA1NDhCQzczNUQ0Q0EKUldUSzFEWEhpMVJRNEdVYm9XNTdEQjN4Kyt5MDZFUVNzYXdqTUcxZUZ6bFY3QUFSYnJ1Vk5WbnAK",
       "endpoints": [
+        "https://mcp-d8g7q8ars1c8af365.api.tcloudbasegateway.com/v1/storages/object/huixiang-updates/updates/latest.json",
         "https://github.com/MaXin-noob/huixiang-win/releases/latest/download/latest.json"
       ],
       "windows": {

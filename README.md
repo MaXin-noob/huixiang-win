@@ -53,7 +53,7 @@ huixiang-win/
 与 KUKO 的不同：
 
 - 不打包 dist，`tauri.conf.json` 的 `build.frontendDist` 直接是 `https://ts.xinmouren.cn`，窗口由 Rust 在 setup 里创建；
-- updater 走本仓库自己的签名公钥与 GitHub Releases（`releases/latest/download/latest.json`），并随 `createUpdaterArtifacts: true` 生成签名产物；
+- updater 走本仓库自己的签名公钥与两个更新源：CloudBase 云存储的 `updates/latest.json`（第一优先）与 GitHub Releases 的 `releases/latest/download/latest.json`（兜底），并随 `createUpdaterArtifacts: true` 生成签名产物；
 - 默认 capability 不授予任何 Tauri API 权限（`permissions: []`）；另新增 `speaking-overlay` capability（窗口 `main`、仅 `allow-set-speaking-users` → 仅 `set_speaking_users` 一个命令、`remote.urls` 精确为 `["https://ts.xinmouren.cn"]`），用于网页把当前说话成员上报给浮窗。生产构建下 Tauri 把 `frontendDist` 指向的 `https://ts.xinmouren.cn` 判定为本地上下文（`is_local_url`），所以同时声明 `local: true`（开发构建下该页面是 remote 来源，靠 remote 规则放行）；其他窗口/其他来源均不可调用该命令。客户端标记、禁用右键、通知放行都在 Rust 侧完成；
 
 ## 壳的行为
@@ -71,7 +71,7 @@ huixiang-win/
 | 导航 | 与入口同源（协议+主机+端口）放行；站外 http/https/mailto 用系统默认浏览器打开并取消应用内导航 |
 | `window.open` / `target="_blank"` | 一律用系统浏览器打开并拒绝在壳内新开窗口（`NewWindowResponse::Deny`） |
 | 数据持久化 | WebView2 默认用户数据目录，登录态与浏览器类似保存在本地 |
-| 自动更新 | 启动约 5 秒后异步请求 `https://github.com/MaXin-noob/huixiang-win/releases/latest/download/latest.json`；发现新版本时弹原生对话框（「立即更新」/「稍后」），确认后下载并运行 NSIS 安装包（`installMode: passive`），安装完成后自动重启。检查失败只在日志记录，不影响使用 |
+| 自动更新 | 启动约 5 秒后异步请求更新端点（`plugins.updater.endpoints` 按顺序：① CloudBase 云存储 `huixiang-updates/updates/latest.json`，② GitHub Releases `latest.json` 兜底；第一个返回有效 release 的生效）；发现新版本时弹原生对话框（「立即更新」/「稍后」），确认后下载并运行 NSIS 安装包（`installMode: passive`），安装完成后自动重启。检查失败只在日志记录，不影响使用 |
 
 ## 开发与构建
 
@@ -132,19 +132,24 @@ node scripts/verify-speaking-overlay.mjs   # 说话头像浮窗实测：启动 e
 
 ## 在线更新与发布（0.1.1 起）
 
-- 更新渠道：GitHub Releases（公开仓库 `MaXin-noob/huixiang-win`）。`src-tauri/tauri.conf.json` 中：
+- 更新渠道：CloudBase 云存储优先 + GitHub Releases 兜底（公开仓库 `MaXin-noob/huixiang-win`）。`src-tauri/tauri.conf.json` 中：
   - `bundle.createUpdaterArtifacts: true`（构建时生成 NSIS 安装包的 `.sig` 签名）；
-  - `plugins.updater.endpoints: ["https://github.com/MaXin-noob/huixiang-win/releases/latest/download/latest.json"]`；
+  - `plugins.updater.endpoints`（数组，按顺序检查，第一个返回有效 release 的生效）：
+    1. `https://mcp-d8g7q8ars1c8af365.api.tcloudbasegateway.com/v1/storages/object/huixiang-updates/updates/latest.json`（CloudBase 云存储，优先）
+    2. `https://github.com/MaXin-noob/huixiang-win/releases/latest/download/latest.json`（GitHub Releases，兜底）
   - `plugins.updater.pubkey`：minisign 签名公钥（已写进仓库配置，**私钥不入库**）；
   - `plugins.updater.windows.installMode: "passive"`（静默安装并显示进度；NSIS 安装完成后会自动重新拉起新版本）。
+- CloudBase 更新源：bucket `huixiang-updates`（公开读），对象 `updates/latest.json`（其中 `platforms.*.url` 指向 CloudBase 上的 exe）与 `updates/v<版本>/huixiang_<版本>_x64-setup.exe`，签名与 GitHub 那份完全相同。`scripts/publish-cloudbase-update.mjs` 负责把 latest.json 的 url 改写成 CloudBase 公开 URL 并上传（PUT，`Authorization: Bearer <API Key>`）。
 - 签名密钥：本机生成于 `%USERPROFILE%\.tauri\huixiang-win.key`（私钥，带密码）与同名 `.pub`（公钥）。发布前需在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置：
   - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件的完整内容（或文件路径）；
-  - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码。
+  - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码；
+  - `CLOUDBASE_ENV_ID`：CloudBase 环境 ID（`mcp-d8g7q8ars1c8af365`）；
+  - `CLOUDBASE_API_KEY`：CloudBase API Key（service_role，用于上传 CloudBase 更新源）。
   私钥与密码只保存在本机/Secrets，不要提交到仓库或写进日志。
 - 发布流程（需发版许可后执行）：
   1. 同步升级 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 的版本号；
   2. 提交并推送 `main`，创建并推送 tag（如 `v0.1.5`）；
-  3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；
+  3. `.github/workflows/release.yml` 在 `v*` tag 上运行：Windows runner 上跑 `cargo test`、用 `tauri-action` 构建 NSIS 安装包 + `.sig` 并发布 GitHub Release（含 `latest.json`）；随后 `Publish update to CloudBase` 步骤把 `latest.json` 的 url 改写成 CloudBase 公开 URL 并上传 `updates/latest.json` 与 `updates/v<版本>/…exe`（第二更新源，下载优先）；
   4. 已安装的旧版客户端启动后约 5 秒检查更新 → 弹窗确认 → 下载安装 → 自动重启。
 - 说明：更新端点是 `releases/latest`（不会指向 draft / prerelease），所以 workflow 中 `releaseDraft: false`、`prerelease: false`；仅网页版内容变更时不需要发客户端新版（壳远程加载网页）。
 - NSIS 安装钩子：`bundle.windows.nsis.installerHooks` 指向 `src-tauri/nsis/installer-hooks.nsh`（UTF-8 with BOM）。用于 0.1.1 旧版升级后旧快捷方式仍指向旧 exe 的问题：迁移 `回响.lnk` 到新 `huixiang.exe`、update 模式补建 `huixiang.lnk`、清理旧 `%LOCALAPPDATA%\回响` 安装目录与旧卸载项（不触碰 `%LOCALAPPDATA%\cn.xinmouren.huixiang` 用户数据）。
