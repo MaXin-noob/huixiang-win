@@ -9,3 +9,7 @@ dist/
 # 本地临时文件
 .tmp/
 *.log
+
+# 验证用文件（本地保留，不进入版本追踪）
+/docs/verification/
+/scripts/verify-*.mjs
