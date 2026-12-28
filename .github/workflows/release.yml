@@ -82,6 +82,7 @@ jobs:
       - name: Publish update to CloudBase (primary source)
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLOUDBASE_ENV_ID: ${{ secrets.CLOUDBASE_ENV_ID }}
           CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
         run: |
