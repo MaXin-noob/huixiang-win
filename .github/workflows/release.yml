@@ -5,6 +5,8 @@ name: Release
 # 需要在仓库 Settings → Secrets and variables → Actions 配置：
 #   TAURI_SIGNING_PRIVATE_KEY          updater 签名私钥（完整内容或文件路径）
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD 私钥密码
+#   CLOUDBASE_ENV_ID                   CloudBase 环境 ID（CloudBase 更新源 bucket huixiang-updates 所在环境）
+#   CLOUDBASE_API_KEY                  CloudBase API Key（service_role，上传 CloudBase 更新源）
 on:
   push:
     tags:
@@ -72,3 +74,22 @@ jobs:
           node scripts/rewrite-latest-json.mjs "${workdir}/latest.json" "${exe_url}"
           gh release upload "${tag}" "${workdir}/latest.json" --repo "${repo}" --clobber
           echo "latest.json url -> ${exe_url}"
+
+      # 第二更新源（客户端 updater 的 endpoints 第一位 = CloudBase，下载优先走它）。
+      # 把 latest.json 的 platforms.*.url 改写成 CloudBase 公开对象 URL，再把安装包
+      # 与改写后的 latest.json 上传到 CloudBase 云存储 bucket huixiang-updates。
+      # 凭据来自 GitHub Secrets：CLOUDBASE_ENV_ID / CLOUDBASE_API_KEY。
+      - name: Publish update to CloudBase (primary source)
+        shell: bash
+        env:
+          CLOUDBASE_ENV_ID: ${{ secrets.CLOUDBASE_ENV_ID }}
+          CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          repo="${GITHUB_REPOSITORY}"
+          workdir="$(mktemp -d)"
+          gh release download "${tag}" --repo "${repo}" --pattern latest.json --dir "${workdir}" --clobber
+          gh release download "${tag}" --repo "${repo}" --pattern "*_x64-setup.exe" --dir "${workdir}" --clobber
+          exe="$(ls "${workdir}"/*_x64-setup.exe | head -n 1)"
+          node scripts/publish-cloudbase-update.mjs "${workdir}/latest.json" "${exe}" "${tag#v}"
