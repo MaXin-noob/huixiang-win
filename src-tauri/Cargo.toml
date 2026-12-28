@@ -1,6 +1,6 @@
 [package]
 name = "huixiang-win"
-version = "0.1.5"
+version = "0.1.6"
 description = "回响 Windows 客户端"
 authors = ["回响"]
 edition = "2024"

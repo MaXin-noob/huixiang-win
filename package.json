@@ -1,7 +1,7 @@
 {
   "name": "huixiang-win",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "回响 Windows 客户端（Tauri 2 薄壳，远程加载 https://ts.xinmouren.cn）",
   "type": "module",
   "scripts": {
