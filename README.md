@@ -4,7 +4,7 @@
 
 **把回响网页版装进 Windows 桌面：双击打开，直接连上服务器。**
 
-回响 Windows 客户端是回响网页版的桌面壳：基于 Tauri 2，直接打开 <https://ts.xinmouren.cn>。网页怎么更新，客户端打开就是最新版——不用下载前端资源，也不用为每次网页改动重新安装。
+回响 Windows 客户端基于 Tauri 2，通过 WebView2 在线加载 <https://ts.xinmouren.cn>。网页功能更新无需重装客户端。首次加载页面和连接语音服务器需要联网。
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078d6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app/)
@@ -31,10 +31,10 @@
 
 ### ⚙️ 客户端设置（设置 → 客户端）
 
-- 开机自启动；关闭窗口时「最小化到托盘」或「直接退出」。
+- 默认关闭开机自启动，正常启动并记住窗口位置和大小。关闭窗口默认隐藏到托盘，可改为直接退出。
 - 界面缩放：100% / 110% / 125%。
-- 全局快捷键：静音、按住说话、显示 / 隐藏窗口；点击录制、Esc 取消，默认可直接使用。
-- 说话头像浮窗：有人说话时在屏幕边缘显示说话成员头像（1–10 人、左 / 右、小 / 中 / 大可选，可关闭）。
+- 默认全局快捷键为 `Ctrl+Shift+M` 切换静音、`Ctrl+Shift+Space` 按住说话、`Ctrl+Shift+H` 显示或隐藏窗口。若与其他程序冲突，可点击录制新组合，按 Esc 取消。
+- 说话头像浮窗默认开启，在屏幕左侧显示最多 5 人的中号头像。可选择 1–10 人、左 / 右、小 / 中 / 大，也可关闭。
 - 客户端更新：可关闭「启动时自动检查更新」，也可随时点「检查更新」。
 
 ### 💡 其他
@@ -62,7 +62,27 @@
 
 客户端使用 [Tauri 2](https://tauri.app/) 构建，安装包为 NSIS；界面与业务逻辑全部来自回响网页版。
 
-开发、构建与验证说明见源码注释（`src-tauri/`、`scripts/`）。
+## 本地开发与构建
+
+在 Windows 上准备 WebView2、Visual Studio C++ 构建工具和 Windows SDK。与[发布工作流](.github/workflows/release.yml)一致，使用 Node.js 22、npm 和稳定版 Rust（MSVC 工具链）。在客户端仓库根目录执行以下命令。
+
+```powershell
+npm ci
+npm run dev
+```
+
+开发模式默认加载线上网页。若已单独启动本地 Web 前端，可在启动客户端前将当前 PowerShell 会话的 `$env:HUIXIANG_URL` 设为 `'http://localhost:5173'`。只使用可信入口。更换入口不会扩展原生权限，[客户端设置](src-tauri/capabilities/client-settings.json)和[说话浮窗](src-tauri/capabilities/speaking.json)仅允许主窗口的本地上下文和指定线上来源调用，本地开发站点可能无法调用这些功能。
+
+客户端将设置和窗口状态分别写入应用配置目录的 `client-settings.json` 和 `window-state.json`。本地联调时可用 `HUIXIANG_CONFIG_DIR` 指定独立配置目录，用 `HUIXIANG_WEBVIEW_DATA_DIR` 单独隔离网页数据。
+
+### 验证与打包
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml
+npm run build -- --no-bundle
+```
+
+第二条命令只编译程序。运行 `npm run build` 可生成 NSIS 安装包，默认输出到 `src-tauri/target/release/bundle/nsis/`。项目启用了更新签名，完整打包需配置签名私钥。正式发布由工作流注入签名配置，版本标签应与 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 一致。
 
 ## 📦 相关仓库
 
