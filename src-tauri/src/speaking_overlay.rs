@@ -15,8 +15,7 @@
 //! - 用户名只作为 `textContent` 写入浮窗，头像只接受 http/https 绝对地址。
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -576,16 +575,270 @@ pub(crate) struct SpeakingUser {
     pub avatar: String,
 }
 
-/// 浮窗状态：槽位状态机 + 计时器代号（每次上报/设置刷新递增，旧计时器据此失效）。
-#[derive(Default)]
-pub(crate) struct SpeakingOverlayState {
-    inner: Mutex<SpeakingOverlayInner>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowPhase {
+    Absent,
+    Creating,
+    Present,
+    Destroying,
 }
 
-#[derive(Default)]
+/// 浮窗状态：槽位状态机、计时器代号及窗口生命周期都只在这里变更。
+///
+/// 此锁内不得调用任何窗口接口，也不得等待主线程；窗口操作由 `reconcile` 在锁外执行。
+#[derive(Debug, Clone, PartialEq)]
+enum WindowPlan {
+    Wait,
+    Create,
+    Show {
+        visible: Vec<OverlaySlot>,
+        settings: OverlaySettings,
+    },
+    Hide,
+    Destroy {
+        generation: u64,
+    },
+}
+
 struct SpeakingOverlayInner {
     slots: SpeakingSlots,
     generation: u64,
+    phase: WindowPhase,
+    release_due: bool,
+}
+
+impl Default for SpeakingOverlayInner {
+    fn default() -> Self {
+        Self {
+            slots: SpeakingSlots::default(),
+            generation: 0,
+            phase: WindowPhase::Absent,
+            release_due: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SchedulerDeadlines {
+    linger: Option<(Instant, u64)>,
+    release: Option<(Instant, u64)>,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct SchedulerShared {
+    deadlines: Mutex<SchedulerDeadlines>,
+    wake: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayWake {
+    Linger(u64),
+    Release(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct SpeakingOverlayState {
+    inner: Mutex<SpeakingOverlayInner>,
+    schedule: Arc<SchedulerShared>,
+}
+
+impl SpeakingOverlayState {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, SpeakingOverlayInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 在持有 `inner` 时发布调度截止时刻。锁顺序固定为 `inner` → `deadlines`。
+    fn publish_deadlines(
+        &self,
+        generation: u64,
+        linger: Option<Instant>,
+        release: Option<Instant>,
+    ) {
+        let mut deadlines = self
+            .schedule
+            .deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deadlines.linger = linger.map(|at| (at, generation));
+        deadlines.release = release.map(|at| (at, generation));
+        self.schedule.wake.notify_one();
+    }
+
+    /// 推进发言状态并发布下一次残留到期时间；隐藏时另起空闲回收时限。
+    fn update_users_at(
+        &self,
+        active: &[SpeakingUser],
+        max_users: u32,
+        now: Instant,
+        overlay: &OverlaySettings,
+        release_delay: Duration,
+    ) {
+        let mut inner = self.lock_inner();
+        let max_users = max_users as usize;
+        inner.slots.set_capacity(max_users);
+        inner.slots.update(active, now);
+        inner.generation = inner.generation.wrapping_add(1);
+        let generation = inner.generation;
+        let visible = inner.slots.visible(now);
+        let next = inner.slots.next_expiry(now);
+        let hidden = !(overlay.enabled && !visible.is_empty());
+        inner.release_due = false;
+        let (linger, release) = if hidden {
+            (None, Some(now + release_delay))
+        } else {
+            (next, None)
+        };
+        self.publish_deadlines(generation, linger, release);
+    }
+
+    /// 设置刷新沿用现有头像状态，但旧代号的计时器和回收任务全部失效。
+    fn refresh_at(
+        &self,
+        max_users: u32,
+        now: Instant,
+        overlay: &OverlaySettings,
+        release_delay: Duration,
+    ) {
+        let mut inner = self.lock_inner();
+        let max_users = max_users as usize;
+        inner.slots.set_capacity(max_users);
+        inner.generation = inner.generation.wrapping_add(1);
+        let generation = inner.generation;
+        let visible = inner.slots.visible(now);
+        let next = inner.slots.next_expiry(now);
+        let hidden = !(overlay.enabled && !visible.is_empty());
+        inner.release_due = false;
+        let (linger, release) = if hidden {
+            (None, Some(now + release_delay))
+        } else {
+            (next, None)
+        };
+        self.publish_deadlines(generation, linger, release);
+    }
+
+    /// 残留到期。若仍有可见成员，发布下一个到期时间；全部消失时才启动空闲回收。
+    fn expire_linger_at(
+        &self,
+        generation: u64,
+        overlay: &OverlaySettings,
+        now: Instant,
+        release_delay: Duration,
+    ) -> bool {
+        let inner = self.lock_inner();
+        if inner.generation != generation {
+            return false;
+        }
+        let visible = inner.slots.visible(now);
+        let next = inner.slots.next_expiry(now);
+        let hidden = !(overlay.enabled && !visible.is_empty());
+        let (linger, release) = if hidden {
+            (None, Some(now + release_delay))
+        } else {
+            (next, None)
+        };
+        self.publish_deadlines(generation, linger, release);
+        true
+    }
+
+    fn mark_release_due(&self, generation: u64) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.generation != generation {
+            return false;
+        }
+        inner.release_due = true;
+        true
+    }
+
+    /// 生成主线程下一步计划。可能发生的阶段变更在这里登记，实际窗口调用由调用者在锁外执行。
+    fn next_plan(&self, overlay: &OverlaySettings, now: Instant) -> WindowPlan {
+        let mut inner = self.lock_inner();
+        let visible = inner.slots.visible(now);
+        let desired = overlay.enabled && !visible.is_empty();
+        match (desired, inner.phase) {
+            (true, WindowPhase::Absent) => {
+                inner.phase = WindowPhase::Creating;
+                WindowPlan::Create
+            }
+            (true, WindowPhase::Present) => {
+                let settings = overlay.clone();
+                drop(inner);
+                WindowPlan::Show { visible, settings }
+            }
+            (true, WindowPhase::Creating | WindowPhase::Destroying) => WindowPlan::Wait,
+            (false, WindowPhase::Present) if inner.release_due => {
+                let generation = inner.generation;
+                WindowPlan::Destroy { generation }
+            }
+            (false, WindowPhase::Present) => WindowPlan::Hide,
+            (false, WindowPhase::Absent | WindowPhase::Creating | WindowPhase::Destroying) => {
+                WindowPlan::Wait
+            }
+        }
+    }
+
+    /// 真正发出销毁请求前复核状态，并先登记为 `Destroying`，防止新发言复用即将销毁的窗口。
+    fn claim_destroy(
+        &self,
+        generation: u64,
+        overlay: &OverlaySettings,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self.lock_inner();
+        let visible = inner.slots.visible(now);
+        let still_hidden = !(overlay.enabled && !visible.is_empty());
+        if inner.generation != generation
+            || inner.phase != WindowPhase::Present
+            || !inner.release_due
+            || !still_hidden
+        {
+            return false;
+        }
+        inner.phase = WindowPhase::Destroying;
+        true
+    }
+
+    fn finish_creation(&self, succeeded: bool) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.phase != WindowPhase::Creating {
+            return false;
+        }
+        inner.phase = if succeeded {
+            WindowPhase::Present
+        } else {
+            WindowPhase::Absent
+        };
+        true
+    }
+
+    fn restore_after_destroy_error(&self) {
+        let mut inner = self.lock_inner();
+        if inner.phase == WindowPhase::Destroying {
+            inner.phase = WindowPhase::Present;
+        }
+    }
+
+    /// 运行时窗口已不存在（收到销毁事件，或接口报告窗口缺失）。
+    fn window_missing(&self) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.phase == WindowPhase::Absent {
+            return false;
+        }
+        inner.phase = WindowPhase::Absent;
+        true
+    }
+
+    fn stop_scheduler(&self) {
+        let mut deadlines = self
+            .schedule
+            .deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deadlines.shutdown = true;
+        self.schedule.wake.notify_all();
+    }
 }
 
 /// 清洗网页上报的说话成员：
@@ -679,14 +932,14 @@ fn overlay_position(
 /// WebView2 环境参数，避免不同参数共用同一数据目录时报错）。
 ///
 /// 浮窗不再在启动时创建：首次有人说话（或设置刷新需要显示）时才按需创建，
-/// 空闲一段时间后销毁窗口释放 WebView2 内存（见 `schedule_overlay_release`）。
+/// 隐藏一段时间后由主线程回收窗口，释放 WebView2 内存。
 pub(crate) fn create_overlay_window(
     app: &AppHandle,
     data_dir: Option<&Path>,
     browser_args: Option<&str>,
 ) -> tauri::Result<WebviewWindow> {
     let about_blank: Url = "about:blank".parse().expect("about:blank is a valid URL");
-    // 初始尺寸取中等档位基准值；真正的大小会在 apply_overlay 时按设置调整。
+    // 初始尺寸取中等档位基准值；真正的大小会在显示浮窗时按设置调整。
     let initial = overlay_metrics(&OverlaySettings::default());
     let mut builder =
         WebviewWindowBuilder::new(app, OVERLAY_LABEL, WebviewUrl::External(about_blank))
@@ -753,27 +1006,222 @@ fn apply_toolwindow_style(window: &WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_toolwindow_style(_window: &WebviewWindow) {}
 
-/// 把清洗后的成员列表与浮窗设置应用到浮窗：
-/// - `overlay.enabled == false` 或列表为空 → 隐藏（浮窗不存在时什么都不做，避免无谓创建）；
-/// - 浮窗窗口存在 → 按档位设置尺寸/位置/排版并显示；
-/// - 浮窗窗口不存在 → 请求后台线程按需创建（创建完成后按最新状态应用）。
-fn apply_overlay(
-    app: &AppHandle,
-    visible: &[OverlaySlot],
-    settings: &OverlaySettings,
-) -> Result<(), String> {
-    if !settings.enabled || visible.is_empty() {
-        if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+#[cfg(test)]
+static WINDOW_BOUNDARY_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 测试中在每个真实窗口调用入口确认状态锁已释放，防止以后又把窗口调用放回锁内。
+#[cfg(test)]
+fn check_window_boundary(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let state = app.state::<SpeakingOverlayState>();
+    assert!(
+        state.inner.try_lock().is_ok(),
+        "窗口操作开始时浮窗状态锁仍被占用"
+    );
+    WINDOW_BOUNDARY_CHECKS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn check_window_boundary(_app: &AppHandle) {}
+
+/// 窗口后端。状态机只产出计划，由该接口在主线程执行实际的窗口调用。
+trait OverlayHost {
+    fn start_creation(&self) -> Result<(), String>;
+    fn contains(&self) -> bool;
+    fn apply(&self, visible: &[OverlaySlot], settings: &OverlaySettings) -> Result<(), String>;
+    fn hide(&self) -> Result<(), String>;
+    fn is_visible(&self) -> Result<bool, String>;
+    fn destroy(&self) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileTrigger {
+    StateChanged,
+    CreationFinished,
+    WindowDestroyed,
+    Wake(OverlayWake),
+}
+
+struct TauriOverlayHost<'a> {
+    app: &'a AppHandle,
+}
+
+impl OverlayHost for TauriOverlayHost<'_> {
+    fn start_creation(&self) -> Result<(), String> {
+        let app = self.app.clone();
+        std::thread::Builder::new()
+            .name("huixiang-overlay-create".into())
+            .spawn(move || {
+                let data_dir = crate::webview_data_dir();
+                let browser_args = crate::debug_browser_args();
+                let started = Instant::now();
+                let result = create_overlay_window(&app, data_dir.as_deref(), browser_args.as_deref());
+                let elapsed = started.elapsed();
+                let callback_app = app.clone();
+                let fallback_app = app.clone();
+                if let Err(err) = app.run_on_main_thread(move || {
+                    finish_overlay_creation(&callback_app, result, elapsed);
+                }) {
+                    eprintln!("[huixiang-win] 调度浮窗创建结果失败: {err}");
+                    fallback_app
+                        .state::<SpeakingOverlayState>()
+                        .finish_creation(false);
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn contains(&self) -> bool {
+        self.app.get_webview_window(OVERLAY_LABEL).is_some()
+    }
+
+    fn apply(&self, visible: &[OverlaySlot], settings: &OverlaySettings) -> Result<(), String> {
+        check_window_boundary(self.app);
+        let overlay = self
+            .app
+            .get_webview_window(OVERLAY_LABEL)
+            .ok_or_else(|| "浮窗窗口不存在".to_string())?;
+        show_overlay_window(&overlay, self.app, visible, settings)
+    }
+
+    fn hide(&self) -> Result<(), String> {
+        check_window_boundary(self.app);
+        if let Some(overlay) = self.app.get_webview_window(OVERLAY_LABEL) {
             overlay.hide().map_err(|err| err.to_string())?;
         }
-        return Ok(());
+        Ok(())
     }
-    match app.get_webview_window(OVERLAY_LABEL) {
-        Some(overlay) => show_overlay_window(&overlay, app, visible, settings),
-        None => {
-            request_overlay_creation(app.clone());
-            Ok(())
+
+    fn is_visible(&self) -> Result<bool, String> {
+        check_window_boundary(self.app);
+        let overlay = self
+            .app
+            .get_webview_window(OVERLAY_LABEL)
+            .ok_or_else(|| "浮窗窗口不存在".to_string())?;
+        overlay.is_visible().map_err(|err| err.to_string())
+    }
+
+    fn destroy(&self) -> Result<(), String> {
+        check_window_boundary(self.app);
+        let overlay = self
+            .app
+            .get_webview_window(OVERLAY_LABEL)
+            .ok_or_else(|| "浮窗窗口不存在".to_string())?;
+        overlay.destroy().map_err(|err| err.to_string())
+    }
+}
+
+/// 执行纯状态机生成的计划。只能在主线程调用，任何窗口调用前都已释放状态锁。
+fn reconcile_overlay<H: OverlayHost>(
+    host: &H,
+    state: &SpeakingOverlayState,
+    overlay: &OverlaySettings,
+    trigger: ReconcileTrigger,
+    release_delay: Duration,
+) {
+    match trigger {
+        ReconcileTrigger::Wake(OverlayWake::Linger(generation)) => {
+            if !state.expire_linger_at(generation, overlay, Instant::now(), release_delay) {
+                return;
+            }
         }
+        ReconcileTrigger::Wake(OverlayWake::Release(generation)) => {
+            if !state.mark_release_due(generation) {
+                return;
+            }
+        }
+        ReconcileTrigger::StateChanged
+        | ReconcileTrigger::CreationFinished
+        | ReconcileTrigger::WindowDestroyed => {}
+    }
+
+    loop {
+        match state.next_plan(overlay, Instant::now()) {
+            WindowPlan::Wait => return,
+            WindowPlan::Create => {
+                if let Err(err) = host.start_creation() {
+                    eprintln!("[huixiang-win] 启动浮窗创建失败: {err}");
+                    state.finish_creation(false);
+                }
+                return;
+            }
+            WindowPlan::Show { visible, settings } => {
+                if let Err(err) = host.apply(&visible, &settings) {
+                    eprintln!("[huixiang-win] 应用说话浮窗失败: {err}");
+                    if !host.contains() && state.window_missing() {
+                        continue;
+                    }
+                }
+                return;
+            }
+            WindowPlan::Hide => {
+                if let Err(err) = host.hide() {
+                    eprintln!("[huixiang-win] 隐藏说话头像浮窗失败: {err}");
+                }
+                return;
+            }
+            WindowPlan::Destroy { generation } => {
+                match host.is_visible() {
+                    Ok(true) => {
+                        eprintln!("[huixiang-win] 说话头像浮窗仍可见，暂不回收");
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("[huixiang-win] 查询说话头像浮窗可见性失败，保留窗口: {err}");
+                        if !host.contains() && state.window_missing() {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+                if !state.claim_destroy(generation, overlay, Instant::now()) {
+                    continue;
+                }
+                match host.destroy() {
+                    Ok(()) => {
+                        eprintln!(
+                            "[huixiang-win] 说话头像浮窗空闲 {}ms，已请求销毁窗口释放内存",
+                            release_delay.as_millis()
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("[huixiang-win] 销毁空闲说话头像浮窗失败: {err}");
+                        if !host.contains() {
+                            if state.window_missing() {
+                                continue;
+                            }
+                        } else {
+                            state.restore_after_destroy_error();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_app(app: &AppHandle, trigger: ReconcileTrigger) {
+    let settings = app.state::<crate::AppState>().settings_snapshot();
+    let state = app.state::<SpeakingOverlayState>();
+    let host = TauriOverlayHost { app };
+    reconcile_overlay(
+        &host,
+        &state,
+        &settings.overlay,
+        trigger,
+        overlay_idle_release_delay(),
+    );
+}
+
+fn schedule_reconcile(app: &AppHandle, trigger: ReconcileTrigger) {
+    let callback_app = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || reconcile_app(&callback_app, trigger)) {
+        eprintln!("[huixiang-win] 调度浮窗主线程刷新失败: {err}");
     }
 }
 
@@ -814,55 +1262,115 @@ fn show_overlay_window(
     Ok(())
 }
 
-/// 是否已有一个后台线程正在创建浮窗（避免说话状态高频上报时重复创建）。
-static OVERLAY_CREATION_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// 后台线程按需创建浮窗。
-///
-/// 不能在同步 IPC 命令（主线程回调，如 `set_speaking_users`）里直接创建第二个 WebView2：
-/// 窗口创建会阻塞等待主事件循环处理创建任务，而主线程正卡在 IPC 回调里，页面 `invoke` 会永远不返回。
-/// 因此放到独立线程创建（Tauri 会把创建任务派发回主事件循环并等待其完成），创建完成后按最新状态应用。
-fn request_overlay_creation(app: AppHandle) {
-    if OVERLAY_CREATION_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        let data_dir = crate::webview_data_dir();
-        let browser_args = crate::debug_browser_args();
-        let started = Instant::now();
-        let result = create_overlay_window(&app, data_dir.as_deref(), browser_args.as_deref());
-        OVERLAY_CREATION_PENDING.store(false, Ordering::SeqCst);
-        match result {
-            Ok(_) => {
+/// 创建仍由独立后台线程发起，不能放进同步 IPC 回调直接等待 WebView2。
+/// 成功或失败都回到主线程登记，再按最新状态决定显示、隐藏或回收。
+fn finish_overlay_creation(
+    app: &AppHandle,
+    result: tauri::Result<WebviewWindow>,
+    elapsed: Duration,
+) {
+    let state = app.state::<SpeakingOverlayState>();
+    match result {
+        Ok(_) => {
+            if state.finish_creation(true) {
                 eprintln!(
                     "[huixiang-win] 按需创建说话头像浮窗耗时 {}ms",
-                    started.elapsed().as_millis()
+                    elapsed.as_millis()
                 );
-                refresh_overlay_after_creation(&app);
+                reconcile_app(app, ReconcileTrigger::CreationFinished);
             }
-            Err(err) => {
+        }
+        Err(err) => {
+            if state.finish_creation(false) {
                 eprintln!("[huixiang-win] 按需创建说话头像浮窗失败: {err}");
             }
         }
-    });
+    }
 }
 
-/// 浮窗创建完成后按最新状态重新应用（不递增 generation，避免打断残留计时与空闲销毁）。
-fn refresh_overlay_after_creation(app: &AppHandle) {
-    let settings = app.state::<crate::AppState>().settings_snapshot();
-    let state = app.state::<SpeakingOverlayState>();
-    let (visible, generation) = {
-        let inner = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (inner.slots.visible(Instant::now()), inner.generation)
-    };
-    if let Err(err) = apply_overlay(app, &visible, &settings.overlay) {
-        eprintln!("[huixiang-win] 应用说话浮窗失败: {err}");
+pub(crate) fn start_scheduler(app: &AppHandle) {
+    let shared = Arc::clone(&app.state::<SpeakingOverlayState>().schedule);
+    let scheduler_app = app.clone();
+    let result = spawn_scheduler_thread(shared, move |wake| {
+        schedule_reconcile(&scheduler_app, ReconcileTrigger::Wake(wake));
+    });
+    if let Err(err) = result {
+        eprintln!("[huixiang-win] 启动浮窗调度线程失败: {err}");
     }
-    if !(settings.overlay.enabled && !visible.is_empty()) {
-        schedule_overlay_release(app.clone(), generation);
+}
+
+pub(crate) fn stop_scheduler(app: &AppHandle) {
+    app.state::<SpeakingOverlayState>().stop_scheduler();
+}
+
+fn spawn_scheduler_thread<F>(
+    shared: Arc<SchedulerShared>,
+    mut notify: F,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnMut(OverlayWake) + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("huixiang-overlay-scheduler".into())
+        .spawn(move || loop {
+            let wake = {
+                let mut deadlines = shared
+                    .deadlines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if deadlines.shutdown {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if let Some((at, generation)) = deadlines.linger {
+                        if at <= now {
+                            deadlines.linger = None;
+                            break OverlayWake::Linger(generation);
+                        }
+                    }
+                    if let Some((at, generation)) = deadlines.release {
+                        if at <= now {
+                            deadlines.release = None;
+                            break OverlayWake::Release(generation);
+                        }
+                    }
+                    let next = [
+                        deadlines.linger.map(|(at, _)| at),
+                        deadlines.release.map(|(at, _)| at),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    match next {
+                        Some(at) => {
+                            let wait = at.saturating_duration_since(now);
+                            if wait.is_zero() {
+                                continue;
+                            }
+                            deadlines = shared
+                                .wake
+                                .wait_timeout(deadlines, wait)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                        }
+                        None => {
+                            deadlines = shared
+                                .wake
+                                .wait(deadlines)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                    }
+                }
+            };
+            notify(wake);
+        })
+}
+
+pub(crate) fn handle_window_destroyed(app: &AppHandle) {
+    let state = app.state::<SpeakingOverlayState>();
+    if state.window_missing() {
+        schedule_reconcile(app, ReconcileTrigger::WindowDestroyed);
     }
 }
 
@@ -876,79 +1384,18 @@ fn overlay_idle_release_delay() -> Duration {
         .unwrap_or(OVERLAY_IDLE_RELEASE_DELAY)
 }
 
-/// 浮窗隐藏后延迟销毁其窗口（及其 WebView2），释放第二套 WebView 的内存。
-///
-/// 只在该 `generation` 仍有效、设置未禁用/未再有可见成员、窗口仍隐藏时销毁；
-/// 期间只要有人再次说话（`set_speaking_users` 递增 generation）就放弃销毁，
-/// 避免说话/停顿交替时反复重建 WebView。
-fn schedule_overlay_release(app: AppHandle, generation: u64) {
-    let delay = overlay_idle_release_delay();
-    std::thread::spawn(move || {
-        std::thread::sleep(delay);
-        let state = app.state::<SpeakingOverlayState>();
-        let settings = app.state::<crate::AppState>().settings_snapshot();
-        let destroyed = {
-            let inner = state
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if inner.generation != generation {
-                return;
-            }
-            if settings.overlay.enabled && !inner.slots.visible(Instant::now()).is_empty() {
-                return;
-            }
-            let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) else {
-                return;
-            };
-            if overlay.is_visible().unwrap_or(true) {
-                return;
-            }
-            match overlay.destroy() {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("[huixiang-win] 销毁空闲说话头像浮窗失败: {err}");
-                    false
-                }
-            }
-        };
-        if destroyed {
-            eprintln!(
-                "[huixiang-win] 说话头像浮窗空闲 {}ms，已销毁窗口释放内存",
-                delay.as_millis()
-            );
-        }
-    });
-}
-
 /// 读取当前设置并重新应用浮窗（设置变更后调用，让开关/人数/位置/尺寸即时生效）。
 pub(crate) fn refresh_overlay(app: &AppHandle) {
     let app_state = app.state::<crate::AppState>();
     let settings = app_state.settings_snapshot();
     let state = app.state::<SpeakingOverlayState>();
-    let now = Instant::now();
-    let (result, next, generation, hidden) = {
-        let mut inner = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.slots.set_capacity(settings.overlay.max_users as usize);
-        inner.generation = inner.generation.wrapping_add(1);
-        let visible = inner.slots.visible(now);
-        let next = inner.slots.next_expiry(now);
-        let result = apply_overlay(app, &visible, &settings.overlay);
-        let hidden = !(settings.overlay.enabled && !visible.is_empty());
-        (result, next, inner.generation, hidden)
-    };
-    if let Err(err) = result {
-        eprintln!("[huixiang-win] 应用说话浮窗设置失败: {err}");
-    }
-    if hidden {
-        schedule_overlay_release(app.clone(), generation);
-    }
-    if let Some(deadline) = next {
-        spawn_linger_timer(app.clone(), deadline, generation);
-    }
+    state.refresh_at(
+        settings.overlay.max_users,
+        Instant::now(),
+        &settings.overlay,
+        overlay_idle_release_delay(),
+    );
+    schedule_reconcile(app, ReconcileTrigger::StateChanged);
 }
 
 /// 生成注入浮窗页面的脚本：先重放幂等的初始化脚本，再应用配置与头像列表。
@@ -971,8 +1418,8 @@ fn overlay_render_script(config_json: &str, items_json: &str) -> String {
 
 /// 网页通过 IPC 调用：上报当前正在说话的成员（顺序无关；同批新发言人按上报顺序追加）。
 ///
-/// 槽位状态机处理 0.5s 残留、固定槽位与满员策略，结果下发浮窗；若有人处于残留期，
-/// 再起一个后台计时器，到期后重新计算并刷新浮窗（没有可见成员时隐藏）。
+/// 槽位状态机处理 0.5s 残留、固定槽位与满员策略，只更新内存状态并刷新调度期限；
+/// 窗口操作统一由主线程在状态锁外执行，因此高层的 IPC 返回值不包含窗口操作的异步错误。
 #[tauri::command]
 pub(crate) fn set_speaking_users(
     app: AppHandle,
@@ -981,70 +1428,15 @@ pub(crate) fn set_speaking_users(
 ) -> Result<(), String> {
     let settings = app.state::<crate::AppState>().settings_snapshot();
     let active = sanitize_speaking_users(users, settings.overlay.max_users as usize);
-    let now = Instant::now();
-    let (result, next, generation, hidden) = {
-        let mut inner = state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.slots.set_capacity(settings.overlay.max_users as usize);
-        inner.slots.update(&active, now);
-        inner.generation = inner.generation.wrapping_add(1);
-        let visible = inner.slots.visible(now);
-        let next = inner.slots.next_expiry(now);
-        let result = apply_overlay(&app, &visible, &settings.overlay);
-        let hidden = !(settings.overlay.enabled && !visible.is_empty());
-        (result, next, inner.generation, hidden)
-    };
-    if hidden {
-        schedule_overlay_release(app.clone(), generation);
-    }
-    if let Some(deadline) = next {
-        spawn_linger_timer(app.clone(), deadline, generation);
-    }
-    result
-}
-
-/// 后台等待残留到期：到期后重新计算可见成员并刷新浮窗；之后若还有残留到期则继续等待。
-///
-/// 每次上报/设置刷新都会递增 `generation`，旧计时器醒来发现代号不符直接退出。
-fn spawn_linger_timer(app: AppHandle, deadline: Instant, generation: u64) {
-    std::thread::spawn(move || {
-        let mut target = deadline;
-        loop {
-            let now = Instant::now();
-            if let Some(wait) = target.checked_duration_since(now) {
-                std::thread::sleep(wait + Duration::from_millis(2));
-            }
-            let state = app.state::<SpeakingOverlayState>();
-            let settings = app.state::<crate::AppState>().settings_snapshot();
-            let (result, next, hidden) = {
-                let inner = state
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if inner.generation != generation {
-                    return;
-                }
-                let now = Instant::now();
-                let visible = inner.slots.visible(now);
-                let next = inner.slots.next_expiry(now);
-                let result = apply_overlay(&app, &visible, &settings.overlay);
-                let hidden = !(settings.overlay.enabled && !visible.is_empty());
-                (result, next, hidden)
-            };
-            if let Err(err) = result {
-                eprintln!("[huixiang-win] 应用说话浮窗失败: {err}");
-            }
-            if hidden {
-                schedule_overlay_release(app.clone(), generation);
-            }
-            match next {
-                Some(next_deadline) => target = next_deadline,
-                None => return,
-            }
-        }
-    });
+    state.update_users_at(
+        &active,
+        settings.overlay.max_users,
+        Instant::now(),
+        &settings.overlay,
+        overlay_idle_release_delay(),
+    );
+    schedule_reconcile(&app, ReconcileTrigger::StateChanged);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1383,5 +1775,514 @@ mod tests {
                 );
             }
         }
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    #[derive(Default)]
+    struct FakeShared {
+        calls: Mutex<Vec<String>>,
+        present: AtomicBool,
+        visible: AtomicBool,
+        fail_apply: AtomicBool,
+        fail_visibility: AtomicBool,
+        fail_destroy: AtomicBool,
+    }
+
+    impl FakeShared {
+        fn record(&self, call: impl Into<String>) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(call.into());
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    struct ApplyGate {
+        entered: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    struct FakeHost {
+        shared: Arc<FakeShared>,
+        gate: Option<ApplyGate>,
+    }
+
+    impl FakeHost {
+        fn new(present: bool) -> (Self, Arc<FakeShared>) {
+            let shared = Arc::new(FakeShared::default());
+            shared.present.store(present, Ordering::SeqCst);
+            (
+                Self {
+                    shared: Arc::clone(&shared),
+                    gate: None,
+                },
+                shared,
+            )
+        }
+
+        fn without_gate(shared: &Arc<FakeShared>) -> Self {
+            Self {
+                shared: Arc::clone(shared),
+                gate: None,
+            }
+        }
+
+        fn finish_creation(&self, state: &SpeakingOverlayState, succeeded: bool) {
+            assert!(state.finish_creation(succeeded));
+            if succeeded {
+                self.shared.present.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl OverlayHost for FakeHost {
+        fn start_creation(&self) -> Result<(), String> {
+            self.shared.record("create");
+            Ok(())
+        }
+
+        fn contains(&self) -> bool {
+            self.shared.present.load(Ordering::SeqCst)
+        }
+
+        fn apply(
+            &self,
+            visible: &[OverlaySlot],
+            _settings: &OverlaySettings,
+        ) -> Result<(), String> {
+            let names = visible
+                .iter()
+                .map(|slot| slot.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            self.shared.record(format!("apply:{names}"));
+            if let Some(gate) = &self.gate {
+                let _ = gate.entered.try_send(());
+                gate.release
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|err| format!("模拟窗口调用等待失败: {err}"))?;
+            }
+            if self.shared.fail_apply.swap(false, Ordering::SeqCst) {
+                return Err("模拟显示失败".into());
+            }
+            self.shared.present.store(true, Ordering::SeqCst);
+            self.shared.visible.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn hide(&self) -> Result<(), String> {
+            self.shared.record("hide");
+            self.shared.visible.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_visible(&self) -> Result<bool, String> {
+            self.shared.record("query");
+            if self.shared.fail_visibility.swap(false, Ordering::SeqCst) {
+                return Err("模拟可见性查询失败".into());
+            }
+            Ok(self.shared.visible.load(Ordering::SeqCst))
+        }
+
+        fn destroy(&self) -> Result<(), String> {
+            self.shared.record("destroy");
+            if self.shared.fail_destroy.swap(false, Ordering::SeqCst) {
+                return Err("模拟销毁失败".into());
+            }
+            self.shared.visible.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn deadline_snapshot(state: &SpeakingOverlayState) -> (Option<(Instant, u64)>, Option<(Instant, u64)>) {
+        let deadlines = state
+            .schedule
+            .deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (deadlines.linger, deadlines.release)
+    }
+
+    #[test]
+    fn state_updates_do_not_wait_for_a_blocked_window_call() {
+        let state = Arc::new(SpeakingOverlayState::default());
+        let overlay = default_overlay();
+        let started = Instant::now();
+        state.update_users_at(
+            &[user("Alice", "")],
+            5,
+            started,
+            &overlay,
+            Duration::from_millis(30),
+        );
+        assert_eq!(
+            state.next_plan(&overlay, started),
+            WindowPlan::Create
+        );
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel();
+        let shared = Arc::new(FakeShared::default());
+        shared.present.store(true, Ordering::SeqCst);
+        let host = FakeHost {
+            shared: Arc::clone(&shared),
+            gate: Some(ApplyGate {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }),
+        };
+        assert!(state.finish_creation(true));
+        let event_state = Arc::clone(&state);
+        let event_overlay = overlay.clone();
+        let event_thread = std::thread::spawn(move || {
+            reconcile_overlay(
+                &host,
+                &event_state,
+                &event_overlay,
+                ReconcileTrigger::StateChanged,
+                Duration::from_millis(30),
+            );
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("主线程应进入模拟窗口调用");
+        assert_eq!(shared.calls(), vec!["apply:Alice"]);
+
+        let update_started = Instant::now();
+        state.update_users_at(
+            &[user("Bob", "")],
+            5,
+            Instant::now(),
+            &overlay,
+            Duration::from_millis(30),
+        );
+        assert!(
+            update_started.elapsed() < Duration::from_millis(200),
+            "窗口调用等待返回时，新发言状态更新不应被阻塞"
+        );
+        assert!(
+            state.inner.try_lock().is_ok(),
+            "窗口调用等待返回时，浮窗状态锁应可取得"
+        );
+        release_tx.send(()).expect("放行模拟窗口调用");
+        event_thread.join().expect("事件线程应正常结束");
+
+        let next_host = FakeHost::without_gate(&shared);
+        reconcile_overlay(
+            &next_host,
+            &state,
+            &overlay,
+            ReconcileTrigger::StateChanged,
+            Duration::from_millis(30),
+        );
+        let last = shared.calls().last().cloned().unwrap_or_default();
+        assert!(
+            last.starts_with("apply:") && last.ends_with("Bob"),
+            "窗口调用返回后应显示最新成员: {last}"
+        );
+    }
+
+    #[test]
+    fn lingering_deadlines_preserve_remaining_members_until_their_own_expiry() {
+        let state = SpeakingOverlayState::default();
+        let overlay = default_overlay();
+        let delay = Duration::from_millis(30);
+        let start = Instant::now();
+        state.update_users_at(&[user("Alice", ""), user("Bob", "")], 5, start, &overlay, delay);
+        assert_eq!(deadline_snapshot(&state), (None, None));
+        assert_eq!(state.next_plan(&overlay, start), WindowPlan::Create);
+        assert!(state.finish_creation(true));
+
+        let alice_stop = start + Duration::from_millis(100);
+        state.update_users_at(&[user("Bob", "")], 5, alice_stop, &overlay, delay);
+        let gen2 = state.lock_inner().generation;
+        let (linger, release) = deadline_snapshot(&state);
+        assert_eq!(linger, Some((alice_stop + Duration::from_millis(500), gen2)));
+        assert_eq!(release, None);
+
+        let bob_stop = start + Duration::from_millis(200);
+        state.update_users_at(&[], 5, bob_stop, &overlay, delay);
+        let gen3 = state.lock_inner().generation;
+        assert_eq!(gen3, gen2 + 1);
+        assert_eq!(
+            deadline_snapshot(&state).0,
+            Some((alice_stop + Duration::from_millis(500), gen3))
+        );
+        assert!(!state.expire_linger_at(gen2, &overlay, alice_stop + Duration::from_millis(500), delay));
+        assert!(!state.mark_release_due(gen2));
+
+        let alice_expiry = alice_stop + Duration::from_millis(500);
+        assert!(state.expire_linger_at(gen3, &overlay, alice_expiry, delay));
+        assert_eq!(
+            deadline_snapshot(&state),
+            (Some((bob_stop + Duration::from_millis(500), gen3)), None)
+        );
+        assert_eq!(
+            state.next_plan(&overlay, alice_expiry),
+            WindowPlan::Show {
+                visible: vec![OverlaySlot {
+                    slot: 1,
+                    name: "Bob".into(),
+                    avatar: String::new(),
+                }],
+                settings: overlay.clone(),
+            }
+        );
+
+        let bob_expiry = bob_stop + Duration::from_millis(500);
+        assert!(state.expire_linger_at(gen3, &overlay, bob_expiry, delay));
+        assert_eq!(
+            deadline_snapshot(&state),
+            (None, Some((bob_expiry + delay, gen3)))
+        );
+        assert_eq!(state.next_plan(&overlay, bob_expiry), WindowPlan::Hide);
+    }
+
+    #[test]
+    fn destroy_request_pending_does_not_lose_new_speech_or_recreate_twice() {
+        let state = SpeakingOverlayState::default();
+        let enabled = default_overlay();
+        let mut disabled = enabled.clone();
+        disabled.enabled = false;
+        let delay = Duration::from_millis(20);
+        let (host, shared) = FakeHost::new(true);
+        let start = Instant::now();
+        state.update_users_at(&[user("Alice", "")], 5, start, &enabled, delay);
+        assert_eq!(
+            state.next_plan(&enabled, start),
+            WindowPlan::Create
+        );
+        assert!(state.finish_creation(true));
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls().last().map(String::as_str), Some("apply:Alice"));
+
+        let hidden_at = start + Duration::from_millis(10);
+        state.refresh_at(5, hidden_at, &disabled, delay);
+        let old_generation = state.lock_inner().generation;
+        assert_eq!(
+            deadline_snapshot(&state).1,
+            Some((hidden_at + delay, old_generation))
+        );
+        reconcile_overlay(&host, &state, &disabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls().last().map(String::as_str), Some("hide"));
+        assert!(!shared.visible.load(Ordering::SeqCst));
+
+        reconcile_overlay(
+            &host,
+            &state,
+            &disabled,
+            ReconcileTrigger::Wake(OverlayWake::Release(old_generation)),
+            delay,
+        );
+        assert_eq!(
+            shared.calls().iter().rev().take(2).cloned().collect::<Vec<_>>(),
+            vec!["destroy".to_string(), "query".to_string()]
+        );
+        assert_eq!(state.lock_inner().phase, WindowPhase::Destroying);
+
+        state.update_users_at(
+            &[user("Carol", "")],
+            5,
+            hidden_at + Duration::from_millis(1),
+            &enabled,
+            delay,
+        );
+        let calls_before_wait = shared.calls();
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls(), calls_before_wait, "销毁尚未完成时不得复用或重建窗口");
+        assert_eq!(state.lock_inner().phase, WindowPhase::Destroying);
+
+        assert!(!state.mark_release_due(old_generation));
+        assert!(state.window_missing());
+        shared.present.store(false, Ordering::SeqCst);
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::WindowDestroyed, delay);
+        assert_eq!(shared.calls().last().map(String::as_str), Some("create"));
+        assert_eq!(state.lock_inner().phase, WindowPhase::Creating);
+        let calls_after_create = shared.calls();
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls(), calls_after_create, "创建未完成时不得重复创建");
+
+        host.finish_creation(&state, true);
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::CreationFinished, delay);
+        let last = shared.calls().last().cloned().unwrap_or_default();
+        assert!(last.starts_with("apply:") && last.ends_with("Carol"), "最后一次显示应包含新发言人: {last}");
+        assert!(shared.visible.load(Ordering::SeqCst));
+
+        let calls_before_stale = shared.calls();
+        reconcile_overlay(
+            &host,
+            &state,
+            &enabled,
+            ReconcileTrigger::Wake(OverlayWake::Release(old_generation)),
+            delay,
+        );
+        assert_eq!(shared.calls(), calls_before_stale, "旧回收任务不得销毁新窗口");
+        assert!(shared.visible.load(Ordering::SeqCst));
+        assert_eq!(state.lock_inner().phase, WindowPhase::Present);
+    }
+
+    #[test]
+    fn release_due_during_creation_is_applied_after_window_exists() {
+        let state = SpeakingOverlayState::default();
+        let enabled = default_overlay();
+        let mut disabled = enabled.clone();
+        disabled.enabled = false;
+        let delay = Duration::from_millis(15);
+        let (host, shared) = FakeHost::new(false);
+        let start = Instant::now();
+        state.update_users_at(&[user("Alice", "")], 5, start, &enabled, delay);
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls(), vec!["create"]);
+        reconcile_overlay(&host, &state, &enabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls(), vec!["create"], "正在创建时重复上报不得重复创建");
+
+        state.refresh_at(5, start + Duration::from_millis(1), &disabled, delay);
+        let generation = state.lock_inner().generation;
+        reconcile_overlay(
+            &host,
+            &state,
+            &disabled,
+            ReconcileTrigger::Wake(OverlayWake::Release(generation)),
+            delay,
+        );
+        assert_eq!(shared.calls(), vec!["create"]);
+        assert_eq!(state.lock_inner().phase, WindowPhase::Creating);
+        assert!(state.lock_inner().release_due);
+
+        host.finish_creation(&state, true);
+        reconcile_overlay(&host, &state, &disabled, ReconcileTrigger::CreationFinished, delay);
+        assert_eq!(shared.calls(), vec!["create", "query", "destroy"]);
+        assert_eq!(state.lock_inner().phase, WindowPhase::Destroying);
+    }
+
+    #[test]
+    fn window_failures_do_not_advance_destroy_or_lose_the_next_update() {
+        let state = SpeakingOverlayState::default();
+        let overlay = default_overlay();
+        let delay = Duration::from_millis(20);
+        let (host, shared) = FakeHost::new(true);
+        let start = Instant::now();
+        state.update_users_at(&[user("Alice", "")], 5, start, &overlay, delay);
+        assert_eq!(
+            state.next_plan(&overlay, start),
+            WindowPlan::Create
+        );
+        assert!(state.finish_creation(true));
+        shared.visible.store(true, Ordering::SeqCst);
+        shared.fail_apply.store(true, Ordering::SeqCst);
+        reconcile_overlay(&host, &state, &overlay, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls(), vec!["apply:Alice"]);
+        assert_eq!(state.lock_inner().phase, WindowPhase::Present);
+        reconcile_overlay(&host, &state, &overlay, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(
+            shared.calls(),
+            vec!["apply:Alice", "apply:Alice"],
+            "显示失败后的下一次有效更新应可重试"
+        );
+        assert!(shared.visible.load(Ordering::SeqCst));
+
+        shared.visible.store(false, Ordering::SeqCst);
+        let mut disabled = overlay.clone();
+        disabled.enabled = false;
+        state.refresh_at(5, start + Duration::from_millis(1), &disabled, delay);
+        let active_generation = state.lock_inner().generation;
+        assert!(state.mark_release_due(active_generation));
+        shared.fail_visibility.store(true, Ordering::SeqCst);
+        let before = shared.calls().len();
+        reconcile_overlay(&host, &state, &disabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(shared.calls()[before..], ["query".to_string()]);
+        assert_eq!(state.lock_inner().phase, WindowPhase::Present);
+        assert!(
+            shared.present.load(Ordering::SeqCst),
+            "可见性查询失败时必须保留窗口"
+        );
+
+        // 销毁请求同步失败时恢复 Present；只有运行时确认销毁事件后才允许重建。
+        shared.fail_destroy.store(true, Ordering::SeqCst);
+        reconcile_overlay(&host, &state, &disabled, ReconcileTrigger::StateChanged, delay);
+        assert_eq!(state.lock_inner().phase, WindowPhase::Present);
+        assert!(shared.present.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn single_scheduler_replaces_old_deadlines_and_exits_cleanly() {
+        let state = SpeakingOverlayState::default();
+        let overlay = default_overlay();
+        let shared = Arc::clone(&state.schedule);
+        let (tx, rx) = mpsc::channel::<OverlayWake>();
+        let worker = spawn_scheduler_thread(shared, move |wake| {
+            let _ = tx.send(wake);
+        })
+        .expect("启动测试调度线程");
+
+        state.update_users_at(&[], 5, Instant::now(), &overlay, Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(20));
+        state.update_users_at(&[], 5, Instant::now(), &overlay, Duration::from_millis(80));
+        let latest_generation = state.lock_inner().generation;
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(600)),
+            Ok(OverlayWake::Release(latest_generation))
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "重置后的旧回收任务不应再触发"
+        );
+
+        state.update_users_at(
+            &[user("Alice", "")],
+            5,
+            Instant::now(),
+            &overlay,
+            Duration::from_millis(80),
+        );
+        state.update_users_at(&[], 5, Instant::now(), &overlay, Duration::from_millis(80));
+        let linger_generation = state.lock_inner().generation;
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(900)),
+            Ok(OverlayWake::Linger(linger_generation))
+        );
+        assert!(!state.mark_release_due(latest_generation));
+        state.stop_scheduler();
+        worker.join().expect("调度线程应响应停止并退出");
+    }
+
+    #[test]
+    fn real_window_boundary_is_reached_after_state_lock_release() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(SpeakingOverlayState::default())
+            .manage(crate::AppState {
+                settings: Mutex::default(),
+                settings_path: Default::default(),
+                window_state_path: Default::default(),
+                capturing: Default::default(),
+                window_state: Mutex::default(),
+                window_dirty: Default::default(),
+                tray_hint_shown: Default::default(),
+            })
+            .build(tauri::generate_context!())
+            .expect("构建无事件循环测试应用");
+        let handle = app.handle();
+        let before = WINDOW_BOUNDARY_CHECKS.load(Ordering::SeqCst);
+        handle.state::<SpeakingOverlayState>().lock_inner().phase = WindowPhase::Present;
+        refresh_overlay(handle);
+        set_speaking_users(handle.clone(), handle.state(), vec![]).expect("接受空成员上报");
+        reconcile_app(handle, ReconcileTrigger::StateChanged);
+        reconcile_app(handle, ReconcileTrigger::StateChanged);
+        let after = WINDOW_BOUNDARY_CHECKS.load(Ordering::SeqCst);
+        assert!(
+            after >= before + 2,
+            "刷新和上报都应到达真实窗口边界且通过锁已释放的断言: before={before}, after={after}"
+        );
     }
 }

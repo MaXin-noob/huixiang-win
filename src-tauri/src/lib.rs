@@ -871,6 +871,7 @@ pub fn run() {
                 window_dirty: AtomicBool::new(false),
                 tray_hint_shown: AtomicBool::new(false),
             });
+            speaking_overlay::start_scheduler(&handle);
 
             let mut builder =
                 WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(entry))
@@ -990,10 +991,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::Exit => {
+            speaking_overlay::stop_scheduler(app_handle);
             save_window_state_now(app_handle);
         }
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } if label == speaking_overlay::OVERLAY_LABEL => {
+            speaking_overlay::handle_window_destroyed(app_handle);
+        }
+        _ => {}
     });
 }
 
